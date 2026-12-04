@@ -92,6 +92,7 @@ struct pass {
 
     // for pl_dispatch_info
     pl_timer timer;
+    bool timer_attempted;
     uint64_t ts_last;
     uint64_t ts_peak;
     uint64_t ts_sum;
@@ -1155,12 +1156,22 @@ static void translate_compute_shader(pl_dispatch dp, pl_shader sh,
     sh->output = PL_SHADER_SIG_NONE;
 }
 
-static void run_pass(pl_dispatch dp, pl_shader sh, struct pass *pass)
+static void run_pass(pl_dispatch dp, pl_shader sh, struct pass *pass, pl_timer timer)
 {
+    pl_timer internal = NULL;
+    if (!timer && (dp->info_callback || pl_msg_test(dp->log, PL_LOG_TRACE))) {
+        if (!pass->timer_attempted) {
+            pass->timer = pl_timer_create(dp->gpu);
+            pass->timer_attempted = true;
+        }
+        internal = pass->timer;
+    }
+
     pl_shader_info shader = &sh->info->info;
+    pass->run_params.timer = PL_DEF(timer, internal);
     pl_pass_run(dp->gpu, &pass->run_params);
 
-    for (uint64_t ts; (ts = pl_timer_query(dp->gpu, pass->timer));) {
+    for (uint64_t ts; internal && (ts = pl_timer_query(dp->gpu, internal));) {
         PL_TRACE(dp, "Spent %.3f ms on shader: %s", ts / 1e6, shader->description);
 
         uint64_t old = pass->samples[pass->ts_idx];
@@ -1369,8 +1380,7 @@ bool pl_dispatch_finish(pl_dispatch dp, const struct pl_dispatch_params *params)
 
     // Dispatch the actual shader
     rparams->target = params->target;
-    rparams->timer = PL_DEF(params->timer, pass->timer);
-    run_pass(dp, sh, pass);
+    run_pass(dp, sh, pass, params->timer);
 
     ret = true;
     // fall through
@@ -1461,8 +1471,7 @@ bool pl_dispatch_compute(pl_dispatch dp, const struct pl_dispatch_compute_params
     }
 
     // Dispatch the actual shader
-    rparams->timer = PL_DEF(params->timer, pass->timer);
-    run_pass(dp, sh, pass);
+    run_pass(dp, sh, pass, params->timer);
 
     ret = true;
     // fall through
@@ -1602,8 +1611,7 @@ bool pl_dispatch_vertex(pl_dispatch dp, const struct pl_dispatch_vertex_params *
     rparams->index_fmt = params->index_fmt;
     rparams->index_buf = params->index_buf;
     rparams->index_offset = params->index_offset;
-    rparams->timer = PL_DEF(params->timer, pass->timer);
-    run_pass(dp, sh, pass);
+    run_pass(dp, sh, pass, params->timer);
 
     ret = true;
     // fall through

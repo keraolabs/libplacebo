@@ -242,31 +242,42 @@ static void metal_clear_blit_tests(pl_gpu gpu)
 
 static void metal_buf_transfer_tests(pl_gpu gpu)
 {
-    const size_t up_offset = 1, down_offset = 3, size = TEX_BYTES + down_offset;
+    const size_t size = TEX_BYTES + 3;
     uint8_t pattern[TEX_BYTES], data[TEX_BYTES];
-    fill_pattern(pattern, TEX_BYTES, 2);
-
     pl_buf up = pl_buf_create(gpu, pl_buf_params(.size = size, .host_mapped = true));
     pl_buf down = pl_buf_create(gpu, pl_buf_params(.size = size, .host_readable = true));
     REQUIRE(up && down);
-    memcpy(up->data + up_offset, pattern, TEX_BYTES);
-
     pl_tex tex = create_rgba8(gpu);
-    bool uploaded = false, downloaded = false;
-    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
-        .tex = tex, .buf = up, .buf_offset = up_offset,
-        .callback = set_flag, .priv = &uploaded,
-    )));
-    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
-        .tex = tex, .buf = down, .buf_offset = down_offset,
-        .callback = set_flag, .priv = &downloaded,
-    )));
+    pl_timer timer = pl_timer_create(gpu);
 
-    pl_gpu_finish(gpu);
-    REQUIRE(uploaded && downloaded);
-    REQUIRE(pl_buf_read(gpu, down, down_offset, data, TEX_BYTES));
-    REQUIRE_MEMEQ(data, pattern, TEX_BYTES);
+    const struct {
+        size_t up, down;
+    } offsets[] = { {0, 0}, {1, 3} };
+    for (int i = 0; i < PL_ARRAY_SIZE(offsets); i++) {
+        fill_pattern(pattern, TEX_BYTES, i + 2);
+        memcpy(up->data + offsets[i].up, pattern, TEX_BYTES);
+        bool uploaded = false, downloaded = false;
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .buf = up, .buf_offset = offsets[i].up, .timer = timer,
+            .callback = set_flag, .priv = &uploaded,
+        )));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .buf = down, .buf_offset = offsets[i].down, .timer = timer,
+            .callback = set_flag, .priv = &downloaded,
+        )));
 
+        pl_gpu_finish(gpu);
+        REQUIRE(uploaded && downloaded);
+        REQUIRE(pl_buf_read(gpu, down, offsets[i].down, data, TEX_BYTES));
+        REQUIRE_MEMEQ(data, pattern, TEX_BYTES);
+        if (timer) {
+            REQUIRE(pl_timer_query(gpu, timer) > 0);
+            REQUIRE(pl_timer_query(gpu, timer) > 0);
+            REQUIRE(pl_timer_query(gpu, timer) == 0);
+        }
+    }
+
+    pl_timer_destroy(gpu, &timer);
     pl_tex_destroy(gpu, &tex);
     pl_buf_destroy(gpu, &up);
     pl_buf_destroy(gpu, &down);
@@ -610,6 +621,7 @@ int metal_tests(void)
         metal_translation_tests(gpu);
         metal_cache_tests(mtl, configs[i].max_apple_family);
         metal_snapshot_tests(mtl);
+        metal_timer_tests(mtl);
         metal_emulated_format_tests(gpu);
         gpu_shader_tests(gpu);
         metal_clear_blit_tests(gpu);

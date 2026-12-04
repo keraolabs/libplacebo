@@ -52,7 +52,8 @@ static MTLSize rect_size(pl_rect3d rc)
 
 // Copies between the texture region of `params` and `buf` at `offset`, with
 // the pitches of `params`
-static void encode_tex_copy(struct metal_cmd *cmd, const struct pl_tex_transfer_params *params,
+static bool encode_tex_copy(pl_gpu gpu, struct metal_cmd *cmd,
+                            const struct pl_tex_transfer_params *params,
                             id<MTLBuffer> buf, size_t offset, bool upload)
 {
     pl_tex tex = params->tex;
@@ -62,7 +63,23 @@ static void encode_tex_copy(struct metal_cmd *cmd, const struct pl_tex_transfer_
                                 : pl_rect_w(params->rc) * tex->params.format->internal_size;
     size_t image_pitch = dims > 2 ? params->depth_pitch : 0;
 
-    id<MTLBlitCommandEncoder> enc = [cmd->buf blitCommandEncoder];
+    struct metal_timer_sample sample = metal_timer_begin(gpu, params->timer);
+    id<MTLBlitCommandEncoder> enc;
+    if (sample.buffer) {
+        MTLBlitPassDescriptor *desc = [MTLBlitPassDescriptor blitPassDescriptor];
+        MTLBlitPassSampleBufferAttachmentDescriptor *attachment = desc.sampleBufferAttachments[0];
+        attachment.sampleBuffer = sample.buffer;
+        attachment.startOfEncoderSampleIndex = sample.index;
+        attachment.endOfEncoderSampleIndex = sample.index + 1;
+        enc = [cmd->buf blitCommandEncoderWithDescriptor:desc];
+    } else {
+        enc = [cmd->buf blitCommandEncoder];
+    }
+    if (!enc) {
+        PL_ERR(gpu, "Metal: failed creating texture copy command encoder");
+        return false;
+    }
+
     if (upload) {
         [enc copyFromBuffer:buf
                sourceOffset:offset
@@ -85,6 +102,9 @@ static void encode_tex_copy(struct metal_cmd *cmd, const struct pl_tex_transfer_
     destinationBytesPerImage:image_pitch];
     }
     [enc endEncoding];
+    if (sample.buffer)
+        metal_timer_end(cmd, params->timer, sample, METAL_TIMER_ENCODER);
+    return true;
 }
 
 // Uploads the texture region of `params` from `staging`, with the pitches of
@@ -97,12 +117,14 @@ static bool upload_staging(pl_gpu gpu, const struct pl_tex_transfer_params *para
     if (!cmd)
         return false;
 
-    encode_tex_copy(cmd, params, staging, 0, true);
-    metal_cmd_use(cmd, &tex_mtl->last_use);
-    if (params->callback)
-        metal_cmd_callback(cmd, params->callback, params->priv);
+    bool ok = encode_tex_copy(gpu, cmd, params, staging, 0, true);
+    if (ok) {
+        metal_cmd_use(cmd, &tex_mtl->last_use);
+        if (params->callback)
+            metal_cmd_callback(cmd, params->callback, params->priv);
+    }
     metal_cmd_end(gpu, cmd);
-    return true;
+    return ok;
 }
 
 // Returns the 32-bit floats of an upload to an emulated format as half
@@ -418,19 +440,23 @@ static bool transfer(pl_gpu gpu, const struct pl_tex_transfer_params *params, bo
     if (!cmd)
         return false;
 
-    if (staging && upload)
+    if (staging && upload) {
         metal_encode_buf_copy(cmd, staging, 0, buf_mtl->buf, offset, size);
-    encode_tex_copy(cmd, params, staging ? staging : buf_mtl->buf, staging ? 0 : offset,
-                    upload);
-    if (staging && !upload)
-        metal_encode_buf_copy(cmd, buf_mtl->buf, offset, staging, 0, size);
+        metal_cmd_use(cmd, &buf_mtl->last_use);
+    }
 
-    metal_cmd_use(cmd, &tex_mtl->last_use);
-    metal_cmd_use(cmd, &buf_mtl->last_use);
-    if (params->callback)
-        metal_cmd_callback(cmd, params->callback, params->priv);
+    bool ok = encode_tex_copy(gpu, cmd, params, staging ? staging : buf_mtl->buf,
+                              staging ? 0 : offset, upload);
+    if (ok) {
+        if (staging && !upload)
+            metal_encode_buf_copy(cmd, buf_mtl->buf, offset, staging, 0, size);
+        metal_cmd_use(cmd, &tex_mtl->last_use);
+        metal_cmd_use(cmd, &buf_mtl->last_use);
+        if (params->callback)
+            metal_cmd_callback(cmd, params->callback, params->priv);
+    }
     metal_cmd_end(gpu, cmd);
-    return true;
+    return ok;
 }
 
 bool metal_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)

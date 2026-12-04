@@ -32,7 +32,6 @@
 #endif
 
 // Argument table entries per shader stage, in every Apple GPU family
-#define MAX_BUFFERS  31
 #define MAX_TEXTURES 31
 #define MAX_SAMPLERS 16
 
@@ -113,10 +112,10 @@ static bool assign_bindings(pl_gpu gpu, const struct pl_pass_params *params,
         }
     }
 
-    if (buffers > MAX_BUFFERS || textures > MAX_TEXTURES || samplers > MAX_SAMPLERS) {
+    if (buffers > METAL_MAX_BUFFERS || textures > MAX_TEXTURES || samplers > MAX_SAMPLERS) {
         PL_ERR(gpu, "Metal: pass needs %d buffers, %d textures and %d samplers, "
                "more than the limits of %d, %d and %d", buffers, textures,
-               samplers, MAX_BUFFERS, MAX_TEXTURES, MAX_SAMPLERS);
+               samplers, METAL_MAX_BUFFERS, MAX_TEXTURES, MAX_SAMPLERS);
         return false;
     }
 

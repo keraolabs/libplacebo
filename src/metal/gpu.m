@@ -135,27 +135,6 @@ static int metal_desc_namespace(pl_gpu gpu, enum pl_desc_type type)
     }
 }
 
-static pl_timer metal_timer_create(pl_gpu gpu)
-{
-    @autoreleasepool {
-        return NULL;
-    }
-}
-
-static void metal_timer_destroy(pl_gpu gpu, pl_timer timer)
-{
-    @autoreleasepool {
-        pl_unreachable();
-    }
-}
-
-static uint64_t metal_timer_query(pl_gpu gpu, pl_timer timer)
-{
-    @autoreleasepool {
-        pl_unreachable();
-    }
-}
-
 static const struct pl_gpu_fns metal_fns = {
     .destroy        = metal_gpu_destroy,
     .tex_destroy    = metal_tex_destroy,

@@ -27,6 +27,7 @@
 #define VERTEX_BUFFER_INDEX 0
 #define PUSHC_BUFFER_INDEX  1
 #define FIRST_UBO_INDEX     2
+#define METAL_MAX_BUFFERS   31
 
 // Raster pass shader stages, indexed by `enum glsl_shader_stage`
 #define METAL_STAGES 2
