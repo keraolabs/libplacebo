@@ -52,6 +52,11 @@ static const spvc_msl_platform spvc_platforms[] = {
     [METAL_PLATFORM_IOS]   = SPVC_MSL_PLATFORM_IOS,
 };
 
+static enum metal_stage_bits pass_stages(const struct pl_pass_params *params)
+{
+    return params->type == PL_PASS_COMPUTE ? STAGE_COMPUTE : STAGE_RASTER;
+}
+
 static const char *stage_glsl(const struct pl_pass_params *params,
                               enum glsl_shader_stage stage)
 {
@@ -268,6 +273,7 @@ static bool translate(pl_gpu gpu, const struct pl_pass_params *params, void *all
 // NUL-terminated strings.
 
 struct cache_header {
+    uint32_t local_size[3];
     uint32_t num_descriptors;
     uint32_t pushc_stages;
 };
@@ -276,7 +282,11 @@ static uint64_t cache_key(pl_gpu gpu, const struct pl_pass_params *params)
 {
     struct pl_mtl *p = PL_PRIV(gpu);
     uint64_t key = CACHE_KEY_METAL_MSL;
-    for (int s = 0; s < METAL_RASTER_STAGES; s++) {
+    pl_hash_merge(&key, params->type);
+    enum metal_stage_bits stages = pass_stages(params);
+    for (int s = 0; s < METAL_STAGES; s++) {
+        if (!(stages & (1 << s)))
+            continue;
         pl_hash_merge(&key, s);
         pl_hash_merge(&key, pl_str0_hash(stage_glsl(params, s)));
     }
@@ -294,8 +304,11 @@ static uint64_t cache_key(pl_gpu gpu, const struct pl_pass_params *params)
 
 static const char *take_string(pl_str *data, void *alloc)
 {
+    if (data->len < 2)
+        return NULL;
+
     const uint8_t *nul = memchr(data->buf, 0, data->len);
-    if (!nul)
+    if (!nul || nul == data->buf)
         return NULL;
 
     pl_str str = pl_str_take(*data, nul - data->buf);
@@ -311,18 +324,21 @@ static bool parse_entry(const struct pl_pass_params *params, pl_str data, void *
         return false;
     memcpy(&header, data.buf, sizeof(header));
     data = pl_str_drop(data, sizeof(header));
+    enum metal_stage_bits stages = pass_stages(params);
     if (header.num_descriptors != params->num_descriptors ||
-        data.len < header.num_descriptors || (header.pushc_stages & ~STAGE_RASTER))
+        data.len < header.num_descriptors || (header.pushc_stages & ~stages))
         return false;
 
-    const uint8_t *stages = data.buf;
+    const uint8_t *desc_stages = data.buf;
     for (int i = 0; i < params->num_descriptors; i++) {
-        if (stages[i] & ~STAGE_RASTER)
+        if (desc_stages[i] & ~stages)
             return false;
     }
 
     data = pl_str_drop(data, header.num_descriptors);
-    for (int s = 0; s < METAL_RASTER_STAGES; s++) {
+    for (int s = 0; s < METAL_STAGES; s++) {
+        if (!(stages & (1 << s)))
+            continue;
         msl[s].source = take_string(&data, alloc);
         msl[s].entry = take_string(&data, alloc);
         if (!msl[s].source || !msl[s].entry)
@@ -332,8 +348,10 @@ static bool parse_entry(const struct pl_pass_params *params, pl_str data, void *
         return false;
 
     out->pushc_stages = header.pushc_stages;
+    if (stages == STAGE_COMPUTE)
+        memcpy(out->local_size, header.local_size, sizeof(out->local_size));
     for (int i = 0; i < params->num_descriptors; i++)
-        out->bindings[i].stages = stages[i];
+        out->bindings[i].stages = desc_stages[i];
     return true;
 }
 
@@ -350,11 +368,8 @@ static bool load_cached(pl_gpu gpu, const struct pl_pass_params *params, void *a
         return false;
 
     bool ok = parse_entry(params, (pl_str) { obj.data, obj.size }, alloc, out, msl);
-    if (ok) {
-        PL_DEBUG(gpu, "Metal: using cached MSL shaders");
-    } else {
+    if (!ok)
         PL_WARN(gpu, "Metal: ignoring malformed cached MSL shaders 0x%"PRIx64, obj.key);
-    }
     pl_cache_obj_free(&obj);
     return ok;
 }
@@ -372,17 +387,21 @@ static void store_cached(pl_gpu gpu, const struct pl_pass_params *params,
     if (!cache)
         return;
 
-    const struct cache_header header = {
+    struct cache_header header = {
         .num_descriptors = params->num_descriptors,
         .pushc_stages = shaders->pushc_stages,
     };
+    memcpy(header.local_size, shaders->local_size, sizeof(header.local_size));
     pl_str data = {0};
     pl_str_append_raw(NULL, &data, &header, sizeof(header));
     for (int i = 0; i < params->num_descriptors; i++) {
         const uint8_t stages = shaders->bindings[i].stages;
         pl_str_append_raw(NULL, &data, &stages, sizeof(stages));
     }
-    for (int s = 0; s < METAL_RASTER_STAGES; s++) {
+    enum metal_stage_bits stages = pass_stages(params);
+    for (int s = 0; s < METAL_STAGES; s++) {
+        if (!(stages & (1 << s)))
+            continue;
         append_string(&data, msl[s].source);
         append_string(&data, msl[s].entry);
     }
@@ -390,19 +409,12 @@ static void store_cached(pl_gpu gpu, const struct pl_pass_params *params,
     pl_cache_str(cache, cache_key(gpu, params), &data);
 }
 
-// Takes the MSL of `params` from the cache, or translates it
-static bool get_msl(pl_gpu gpu, const struct pl_pass_params *params, void *alloc,
-                    struct metal_shaders *out, struct metal_msl msl[METAL_STAGES])
+static bool translate_stages(pl_gpu gpu, const struct pl_pass_params *params, void *alloc,
+                             struct metal_shaders *out, struct metal_msl msl[METAL_STAGES])
 {
-    if (params->type == PL_PASS_COMPUTE)
-        return translate(gpu, params, alloc, GLSL_SHADER_COMPUTE, out,
-                         &msl[GLSL_SHADER_COMPUTE]);
-
-    if (load_cached(gpu, params, alloc, out, msl))
-        return true;
-
-    for (int s = 0; s < METAL_RASTER_STAGES; s++) {
-        if (!translate(gpu, params, alloc, s, out, &msl[s]))
+    enum metal_stage_bits stages = pass_stages(params);
+    for (int s = 0; s < METAL_STAGES; s++) {
+        if ((stages & (1 << s)) && !translate(gpu, params, alloc, s, out, &msl[s]))
             return false;
     }
 
@@ -415,27 +427,52 @@ static MTLLanguageVersion language_version(struct metal_msl_target target)
 }
 
 static id<MTLFunction> build_function(pl_gpu gpu, enum glsl_shader_stage stage,
-                                      struct metal_msl msl)
+                                     struct metal_msl msl, bool cached)
 {
+    NSString *source = @(msl.source);
+    NSString *entry = @(msl.entry);
+    enum pl_log_level level = cached ? PL_LOG_WARN : PL_LOG_ERR;
+    if (!source || !entry) {
+        PL_MSG(gpu, level, "Metal: invalid UTF-8 in %s%s shader MSL",
+               cached ? "cached " : "", stage_names[stage]);
+        return nil;
+    }
+
     struct pl_mtl *p = PL_PRIV(gpu);
     MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
     opts.languageVersion = language_version(p->msl_target);
     opts.fastMathEnabled = NO;
 
     NSError *error = nil;
-    id<MTLLibrary> lib = [p->device newLibraryWithSource:@(msl.source)
+    id<MTLLibrary> lib = [p->device newLibraryWithSource:source
                                                  options:opts
                                                    error:&error];
-    id<MTLFunction> fn = [lib newFunctionWithName:@(msl.entry)];
-    int level = fn ? PL_LOG_DEBUG : PL_LOG_ERR;
-    PL_MSG(gpu, level, "%s shader MSL source:", stage_names[stage]);
-    pl_msg_source(gpu->log, level, msl.source);
+    id<MTLFunction> fn = [lib newFunctionWithName:entry];
+    enum pl_log_level source_level = fn || cached ? PL_LOG_DEBUG : PL_LOG_ERR;
+    PL_MSG(gpu, source_level, "%s shader MSL source:", stage_names[stage]);
+    pl_msg_source(gpu->log, source_level, msl.source);
     if (!fn) {
-        PL_ERR(gpu, "Metal: failed compiling the %s shader MSL: %s", stage_names[stage],
+        PL_MSG(gpu, level, "Metal: failed compiling %s%s shader MSL: %s",
+               cached ? "cached " : "", stage_names[stage],
                error ? error.localizedDescription.UTF8String : "no entry point");
     }
 
     return fn;
+}
+
+static bool build_functions(pl_gpu gpu, const struct pl_pass_params *params,
+                            const struct metal_msl msl[METAL_STAGES],
+                            struct metal_shaders *out, bool cached)
+{
+    enum metal_stage_bits stages = pass_stages(params);
+    for (int s = 0; s < METAL_STAGES; s++) {
+        if (!(stages & (1 << s)))
+            continue;
+        out->functions[s] = build_function(gpu, s, msl[s], cached);
+        if (!out->functions[s])
+            return false;
+    }
+    return true;
 }
 
 bool metal_compile_shaders(pl_gpu gpu, const struct pl_pass_params *params,
@@ -446,17 +483,21 @@ bool metal_compile_shaders(pl_gpu gpu, const struct pl_pass_params *params,
     };
     void *tmp = pl_tmp(NULL);
     struct metal_msl msl[METAL_STAGES];
-    bool ok = assign_bindings(gpu, params, out->bindings) &&
-              get_msl(gpu, params, tmp, out, msl);
-
-    bool compute = params->type == PL_PASS_COMPUTE;
-    int first = compute ? GLSL_SHADER_COMPUTE : GLSL_SHADER_VERTEX;
-    int end = compute ? METAL_STAGES : METAL_RASTER_STAGES;
-    for (int s = first; ok && s < end; s++) {
-        out->functions[s] = build_function(gpu, s, msl[s]);
-        ok = out->functions[s];
+    bool ok = assign_bindings(gpu, params, out->bindings);
+    if (ok && load_cached(gpu, params, tmp, out, msl)) {
+        if (build_functions(gpu, params, msl, out, true)) {
+            PL_DEBUG(gpu, "Metal: using cached MSL shaders");
+            goto done;
+        }
+        out->pushc_stages = 0;
+        for (int i = 0; i < params->num_descriptors; i++)
+            out->bindings[i].stages = 0;
     }
-    if (ok && !compute)
+    ok = ok && translate_stages(gpu, params, tmp, out, msl) &&
+               build_functions(gpu, params, msl, out, false);
+
+done:
+    if (ok)
         store_cached(gpu, params, out, msl);
 
     pl_free(tmp);

@@ -10,6 +10,7 @@
 #define TARGET_W        64
 #define TARGET_H        48
 #define TARGET_BYTES    (TARGET_W * TARGET_H * 4)
+#define COMPUTE_VALUES  64
 
 // Every MSL source SPIRV-Cross writes starts with this line
 #define MSL_MARKER              "#include <metal_stdlib>"
@@ -30,6 +31,7 @@ struct translation_count {
     int spirv_cross;
     int warnings;
     int errors;
+    int invalid_workgroups;
 };
 
 // Prints messages at INFO and above; the DEBUG output of every pass creation
@@ -39,6 +41,8 @@ static void count_translation_logs(void *priv, enum pl_log_level level, const ch
     struct translation_count *count = priv;
     if (level <= PL_LOG_ERR)
         count->errors++;
+    if (level == PL_LOG_ERR && strstr(msg, "invalid compute workgroup size"))
+        count->invalid_workgroups++;
     if (level == PL_LOG_WARN)
         count->warnings++;
     if (level == PL_LOG_DEBUG && strstr(msg, "with glslang"))
@@ -223,7 +227,7 @@ struct damaged_entries {
     int num;
 };
 
-static void copy_first_half(void *priv, pl_cache_obj obj)
+static void copy_msl_entry(void *priv, pl_cache_obj obj)
 {
     struct damaged_entries *damaged = priv;
     if (pl_str_find((pl_str) { obj.data, obj.size }, pl_str0(MSL_MARKER)) < 0)
@@ -231,19 +235,41 @@ static void copy_first_half(void *priv, pl_cache_obj obj)
     REQUIRE_CMP(damaged->num, <, MAX_CACHED_PASSES, "d");
     damaged->objs[damaged->num++] = (pl_cache_obj) {
         .key  = obj.key,
-        .data = pl_memdup(NULL, obj.data, obj.size / 2),
-        .size = obj.size / 2,
+        .data = pl_memdup(NULL, obj.data, obj.size),
+        .size = obj.size,
         .free = pl_free,
     };
 }
 
-// Cuts every MSL entry of `cache` to its first half, returning their number
-static int damage_msl_entries(pl_cache cache)
+static void truncate_entry(pl_cache_obj *obj)
+{
+    obj->size /= 2;
+}
+
+static void obsolete_entry(pl_cache_obj *obj)
+{
+    const size_t local_size_bytes = sizeof(uint32_t[3]);
+    REQUIRE_CMP(obj->size, >, local_size_bytes, "zu");
+    obj->size -= local_size_bytes;
+    memmove(obj->data, (uint8_t *) obj->data + local_size_bytes, obj->size);
+}
+
+static void corrupt_source(pl_cache_obj *obj)
+{
+    pl_str data = { obj->data, obj->size };
+    int marker = pl_str_find(data, pl_str0(MSL_MARKER));
+    REQUIRE_CMP(marker, >=, 0, "d");
+    data.buf[marker] = '@';
+}
+
+static int damage_msl_entries(pl_cache cache, void (*damage)(pl_cache_obj *))
 {
     struct damaged_entries damaged = {0};
-    pl_cache_iterate(cache, copy_first_half, &damaged);
-    for (int i = 0; i < damaged.num; i++)
+    pl_cache_iterate(cache, copy_msl_entry, &damaged);
+    for (int i = 0; i < damaged.num; i++) {
+        damage(&damaged.objs[i]);
         pl_cache_set(cache, &damaged.objs[i]);
+    }
     return damaged.num;
 }
 
@@ -282,6 +308,14 @@ static void destroy_gpu(struct cache_test *t, pl_metal *mtl, pl_cache *cache)
     pl_cache_destroy(cache);
 }
 
+static void save_cache(struct cache_test *t, pl_cache cache)
+{
+    t->saved_size = pl_cache_save(cache, NULL, 0);
+    t->saved = realloc(t->saved, t->saved_size);
+    REQUIRE(t->saved);
+    REQUIRE_CMP(pl_cache_save(cache, t->saved, t->saved_size), ==, t->saved_size, "zu");
+}
+
 static void cold_start(struct cache_test *t)
 {
     pl_cache cache = pl_cache_create(pl_cache_params(.log = t->log));
@@ -293,10 +327,7 @@ static void cold_start(struct cache_test *t)
     t->cold = t->count;
     require_msl_entries(cache, t->cold.glslang / STAGES_PER_PASS);
 
-    t->saved_size = pl_cache_save(cache, NULL, 0);
-    t->saved = malloc(t->saved_size);
-    REQUIRE(t->saved);
-    REQUIRE_CMP(pl_cache_save(cache, t->saved, t->saved_size), ==, t->saved_size, "zu");
+    save_cache(t, cache);
     destroy_gpu(t, &mtl, &cache);
 }
 
@@ -316,11 +347,11 @@ static void warm_start(struct cache_test *t)
     destroy_gpu(t, &mtl, &cache);
 }
 
-static void damaged_start(struct cache_test *t)
+static void damaged_start(struct cache_test *t, void (*damage)(pl_cache_obj *))
 {
     const int passes = t->cold.glslang / STAGES_PER_PASS;
     pl_cache cache = load_saved_cache(t);
-    REQUIRE_CMP(damage_msl_entries(cache), ==, passes, "d");
+    REQUIRE_CMP(damage_msl_entries(cache, damage), ==, passes, "d");
     pl_metal mtl = create_gpu(t, cache);
     uint8_t out[TARGET_BYTES];
     run_fixed_workload(mtl->gpu, out);
@@ -330,6 +361,97 @@ static void damaged_start(struct cache_test *t)
     REQUIRE_MEMEQ(out, t->cold_out, TARGET_BYTES);
     require_msl_entries(cache, passes);
     destroy_gpu(t, &mtl, &cache);
+}
+
+static const struct pl_pass_params compute_params = {
+    .type = PL_PASS_COMPUTE,
+    .glsl_shader = "#version 450\n"
+                   "layout(local_size_x=8, local_size_y=4, local_size_z=2) in;\n"
+                   "layout(std430, binding=0) writeonly buffer Result { uint values[64]; };\n"
+                   "layout(push_constant) uniform Push { uint base; };\n"
+                   "void main() {\n"
+                   "    uvec3 pos = gl_LocalInvocationID;\n"
+                   "    if (any(greaterThanEqual(pos, uvec3(8, 4, 2)))) return;\n"
+                   "    uint i = pos.x + 8u * pos.y + 32u * pos.z;\n"
+                   "    values[i] = base + gl_LocalInvocationIndex;\n"
+                   "}\n",
+    .descriptors = &(struct pl_desc) {
+        .name = "Result", .type = PL_DESC_BUF_STORAGE, .access = PL_DESC_ACCESS_WRITEONLY,
+    },
+    .num_descriptors = 1,
+    .push_constants_size = sizeof(uint32_t),
+};
+
+static void run_compute_workload(pl_gpu gpu, uint32_t out[COMPUTE_VALUES])
+{
+    pl_pass pass = pl_pass_create(gpu, &compute_params);
+    REQUIRE(pass);
+    uint32_t initial[COMPUTE_VALUES] = {0};
+    pl_buf result = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(initial), .storable = true, .host_readable = true,
+        .initial_data = initial,
+    ));
+    REQUIRE(result);
+    uint32_t base = 41;
+    pl_pass_run(gpu, &(struct pl_pass_run_params) {
+        .pass = pass, .compute_groups = {1, 1, 1}, .push_constants = &base,
+        .desc_bindings = &(struct pl_desc_binding) { .object = result },
+    });
+    REQUIRE(pl_buf_read(gpu, result, 0, out, sizeof(initial)));
+    for (int i = 0; i < COMPUTE_VALUES; i++)
+        REQUIRE_CMP(out[i], ==, base + i, PRIu32);
+    pl_buf_destroy(gpu, &result);
+    pl_pass_destroy(gpu, &pass);
+}
+
+static void compute_cache_test(struct cache_test *t)
+{
+    uint32_t cold[COMPUTE_VALUES], warm[COMPUTE_VALUES];
+    pl_cache cache = pl_cache_create(pl_cache_params(.log = t->log));
+    pl_metal mtl = create_gpu(t, cache);
+    run_compute_workload(mtl->gpu, cold);
+    REQUIRE_CMP(t->count.glslang, ==, 1, "d");
+    REQUIRE_CMP(t->count.spirv_cross, ==, 1, "d");
+    save_cache(t, cache);
+    destroy_gpu(t, &mtl, &cache);
+
+    void (*damages[])(pl_cache_obj *) = { NULL, truncate_entry, corrupt_source };
+    for (int i = 0; i < PL_ARRAY_SIZE(damages); i++) {
+        cache = load_saved_cache(t);
+        if (damages[i])
+            REQUIRE_CMP(damage_msl_entries(cache, damages[i]), ==, 1, "d");
+        mtl = create_gpu(t, cache);
+        run_compute_workload(mtl->gpu, warm);
+        int misses = damages[i] != NULL;
+        REQUIRE_CMP(t->count.glslang, ==, misses, "d");
+        REQUIRE_CMP(t->count.spirv_cross, ==, misses, "d");
+        REQUIRE_CMP(t->count.warnings, ==, misses, "d");
+        REQUIRE_MEMEQ(warm, cold, sizeof(warm));
+        destroy_gpu(t, &mtl, &cache);
+    }
+}
+
+static void require_invalid_cached_size(struct cache_test *t, const uint32_t local_size[3])
+{
+    pl_cache cache = load_saved_cache(t);
+    struct damaged_entries entries = {0};
+    pl_cache_iterate(cache, copy_msl_entry, &entries);
+    REQUIRE_CMP(entries.num, ==, 1, "d");
+    pl_cache_obj *obj = &entries.objs[0];
+    const size_t local_size_bytes = sizeof(uint32_t[3]);
+    REQUIRE_CMP(obj->size, >, local_size_bytes, "zu");
+    memcpy(obj->data, local_size, local_size_bytes);
+    pl_cache_set(cache, obj);
+
+    pl_metal mtl = create_gpu(t, cache);
+    REQUIRE(!pl_pass_create(mtl->gpu, &compute_params));
+    REQUIRE_CMP(t->count.invalid_workgroups, ==, 1, "d");
+    REQUIRE_CMP(t->count.glslang, ==, 0, "d");
+    REQUIRE_CMP(t->count.spirv_cross, ==, 0, "d");
+    REQUIRE_CMP(t->count.warnings, ==, 0, "d");
+    REQUIRE(!pl_gpu_is_failed(mtl->gpu));
+    pl_metal_destroy(&mtl);
+    pl_cache_destroy(&cache);
 }
 
 void metal_cache_tests(pl_metal mtl, int max_apple_family)
@@ -348,7 +470,14 @@ void metal_cache_tests(pl_metal mtl, int max_apple_family)
 
     cold_start(&t);
     warm_start(&t);
-    damaged_start(&t);
+    damaged_start(&t, truncate_entry);
+    damaged_start(&t, obsolete_entry);
+    compute_cache_test(&t);
+
+    const uint32_t *limits = mtl->gpu->glsl.max_group_size;
+    require_invalid_cached_size(&t, (uint32_t[3]) { 0, 4, 2 });
+    require_invalid_cached_size(&t, (uint32_t[3]) { 1, limits[1] + 1, 1 });
+    require_invalid_cached_size(&t, limits);
 
     free(t.saved);
     pl_log_destroy(&t.log);

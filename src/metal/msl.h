@@ -29,7 +29,6 @@
 #define FIRST_DESC_BUFFER_INDEX 2
 #define METAL_MAX_BUFFERS       31
 
-#define METAL_RASTER_STAGES 2
 #define METAL_STAGES 3
 
 enum metal_stage_bits {
