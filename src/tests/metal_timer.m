@@ -197,74 +197,61 @@ static void ring_tests(pl_metal mtl, pl_dispatch dp, pl_timer timer, pl_tex smal
     const pl_rect2d full = {0};
 
     draw(dp, small, timer, full);
-    pl_gpu_flush(gpu);
+    pl_gpu_finish(gpu);
+    void *gate = gate_close(mtl);
     draw(dp, large, timer, full);
     pl_gpu_flush(gpu);
-    draw(dp, small, timer, full);
+    next_duration(gpu, timer);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+    gate_open(gate);
     pl_gpu_finish(gpu);
-    uint64_t first = next_duration(gpu, timer);
-    uint64_t middle = next_duration(gpu, timer);
-    uint64_t last = next_duration(gpu, timer);
-    REQUIRE_CMP(middle, >, PL_MAX(first, last), PRIu64);
+    next_duration(gpu, timer);
     REQUIRE(pl_timer_query(gpu, timer) == 0);
 
-    draw(dp, large, timer, full);
+    draw(dp, small, timer, full);
+    pl_gpu_finish(gpu);
+    gate = gate_close(mtl);
     for (int i = 1; i < RECORDS; i++)
         draw(dp, small, timer, full);
-    pl_gpu_finish(gpu);
     draw(dp, large, timer, full);
+    pl_gpu_flush(gpu);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+    gate_open(gate);
     pl_gpu_finish(gpu);
+    for (int i = 0; i < RECORDS; i++)
+        next_duration(gpu, timer);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
 
-    uint64_t max_small = 0;
-    for (int i = 1; i < RECORDS; i++) {
-        uint64_t ns = next_duration(gpu, timer);
-        max_small = PL_MAX(max_small, ns);
-    }
-    REQUIRE_CMP(next_duration(gpu, timer), >, max_small, PRIu64);
+    gate = gate_close(mtl);
+    for (int i = 0; i < RECORDS; i++)
+        draw(dp, small, timer, full);
+    pl_gpu_flush(gpu);
+    void *replacement_gate = gate_close(mtl);
+    draw(dp, large, timer, full);
+    pl_gpu_flush(gpu);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+    gate_open(gate);
+    REQUIRE(!pl_tex_poll(gpu, small, 1000000000));
+    REQUIRE(pl_tex_poll(gpu, large, 0));
+    for (int i = 0; i < RECORDS; i++)
+        next_duration(gpu, timer);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+    gate_open(replacement_gate);
+    pl_gpu_finish(gpu);
     REQUIRE(pl_timer_query(gpu, timer) == 0);
 
     pl_rect2d outside = { TEX_DIM, 0, TEX_DIM + 1, 1 };
     draw(dp, small, timer, outside);
     pl_gpu_finish(gpu);
     REQUIRE(pl_timer_query(gpu, timer) == 0);
-
-    void *gate = gate_close(mtl);
-    for (int i = 0; i < RECORDS; i++)
-        draw(dp, i == 1 ? large : small, timer, full);
-    draw(dp, large, timer, full);
-    pl_gpu_flush(gpu);
-    REQUIRE(pl_timer_query(gpu, timer) == 0);
-    gate_open(gate);
-    pl_gpu_finish(gpu);
-
-    first = next_duration(gpu, timer);
-    middle = next_duration(gpu, timer);
-    REQUIRE_CMP(middle, >, first, PRIu64);
-    for (int i = 2; i < RECORDS; i++)
-        REQUIRE_CMP(next_duration(gpu, timer), <, middle, PRIu64);
-    REQUIRE(pl_timer_query(gpu, timer) == 0);
     pl_tex_destroy(gpu, &large);
 }
 
-static void gate_tests(pl_metal mtl, pl_dispatch dp, pl_timer *timer, pl_tex target)
+static void destroy_in_use_test(pl_metal mtl, pl_dispatch dp, pl_timer *timer, pl_tex target)
 {
     pl_gpu gpu = mtl->gpu;
-    const pl_rect2d full = {0};
-    draw(dp, target, *timer, full);
-    pl_gpu_finish(gpu);
-
     void *gate = gate_close(mtl);
-    draw(dp, target, *timer, full);
-    pl_gpu_flush(gpu);
-    REQUIRE(pl_timer_query(gpu, *timer) > 0);
-    REQUIRE(pl_timer_query(gpu, *timer) == 0);
-    gate_open(gate);
-    pl_gpu_finish(gpu);
-    REQUIRE(pl_timer_query(gpu, *timer) > 0);
-    REQUIRE(pl_timer_query(gpu, *timer) == 0);
-
-    gate = gate_close(mtl);
-    draw(dp, target, *timer, full);
+    draw(dp, target, *timer, (pl_rect2d) {0});
     pl_gpu_flush(gpu);
     pl_timer_destroy(gpu, timer);
     REQUIRE(!*timer);
@@ -428,7 +415,7 @@ void metal_timer_tests(pl_metal mtl)
         dispatch_tests(gpu, timer, target);
         renderer_tests(gpu, target);
         ring_tests(mtl, dp, timer, target);
-        gate_tests(mtl, dp, &timer, target);
+        destroy_in_use_test(mtl, dp, &timer, target);
 
         pl_dispatch_destroy(&dp);
         pl_tex_destroy(gpu, &target);

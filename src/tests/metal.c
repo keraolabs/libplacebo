@@ -143,7 +143,6 @@ static void metal_limits_tests(pl_metal mtl, struct expected exp)
 }
 
 static void metal_storage_format_tests(pl_metal mtl)
-
 {
     const char *no_write[] = { "bgr565", "a1bgr5", "abgr4", "bgr5a1" };
     const char *tier1[] = { "r32f", "r32u", "r32i" };
@@ -178,7 +177,6 @@ static void metal_storage_format_tests(pl_metal mtl)
     require_caps(gpu, "bgra8", PL_FMT_CAP_STORABLE, PL_FMT_CAP_READWRITE);
     require_caps(gpu, "bgr10a2", PL_FMT_CAP_STORABLE, PL_FMT_CAP_READWRITE);
 }
-
 
 static void metal_format_tests(pl_gpu gpu, struct expected exp)
 {

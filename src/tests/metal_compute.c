@@ -276,6 +276,41 @@ static void storage_image_readwrite_test(pl_gpu gpu, pl_dispatch dp)
     pl_tex_destroy(gpu, &src);
 }
 
+static void storage_image_integer_tests(pl_gpu gpu, pl_dispatch dp)
+{
+    const struct {
+        const char *format, *body;
+        uint32_t expected;
+    } tests[] = {
+        { "r32u", "imageStore(dest, ivec2(0), uvec4(0xf1234567u));", 0xf1234567u },
+        { "r32i", "imageStore(dest, ivec2(0), ivec4(-16777217));", (uint32_t) -16777217 },
+    };
+    for (int i = 0; i < PL_ARRAY_SIZE(tests); i++) {
+        pl_tex storage = pl_tex_create(gpu, pl_tex_params(
+            .format = pl_find_named_fmt(gpu, tests[i].format), .w = 1, .h = 1,
+            .storable = true, .host_readable = true, .initial_data = &(uint32_t) {0},
+        ));
+        REQUIRE(storage);
+        pl_shader sh = pl_dispatch_begin(dp);
+        REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+            .body = tests[i].body, .compute = true, .compute_group_size = {1, 1},
+            .descriptors = &(struct pl_shader_desc) {
+                .desc = { .name = "dest", .type = PL_DESC_STORAGE_IMG,
+                          .access = PL_DESC_ACCESS_WRITEONLY },
+                .binding = { .object = storage },
+            },
+            .num_descriptors = 1,
+        }));
+        REQUIRE(pl_dispatch_compute(dp, pl_dispatch_compute_params(
+            .shader = &sh, .dispatch_size = {1, 1, 1},
+        )));
+        uint32_t result = 0;
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = storage, .ptr = &result)));
+        REQUIRE_CMP(result, ==, tests[i].expected, PRIx32);
+        pl_tex_destroy(gpu, &storage);
+    }
+}
+
 static void hdr_peak_test(pl_gpu gpu)
 {
     pl_tex src = pl_tex_create(gpu, pl_tex_params(
@@ -353,6 +388,7 @@ void metal_compute_tests(pl_metal mtl)
     REQUIRE(dp);
     storage_image_write_tests(gpu, dp);
     storage_image_readwrite_test(gpu, dp);
+    storage_image_integer_tests(gpu, dp);
     pl_dispatch_destroy(&dp);
     hdr_peak_test(gpu);
 }

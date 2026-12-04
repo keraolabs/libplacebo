@@ -18,8 +18,8 @@ foreach t : tests
   endif
   env = {}
   if t == 'metal.c'
-        sources += ['metal_pass.c', 'metal_compute.c', 'metal_interop.c',
-                    'metal_cache.c', 'metal_timer.m']
+    sources += ['metal_pass.c', 'metal_compute.c', 'metal_interop.c',
+                'metal_cache.c', 'metal_timer.m']
     deps += dependency('appleframeworks',
                        modules: ['CoreFoundation', 'CoreVideo', 'IOSurface'])
     if host_machine.subsystem() == 'ios'
