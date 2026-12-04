@@ -1,6 +1,7 @@
 #include "metal_tests.h"
 #include "pl_thread.h"
 
+#include <limits.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 
@@ -12,6 +13,10 @@
 #define MAX_TEX_DIM_LARGE       32768
 #define MAX_TEX_3D_DIM          2048
 #define MAX_SET_BYTES           4096
+#define APPLE5_MAX_SHMEM        (32 * 1024)
+#define APPLE5_MAX_THREADS      1024
+#define READWRITE_TIER1         1
+#define READWRITE_TIER2         2
 
 // Prefix of every result line and of no other: `validation
 // MTL_DEBUG_LAYER=<value>` first, one `config <name> Apple<family>` for each
@@ -22,6 +27,10 @@
 struct expected {
     int apple_family;
     bool float32_filtering;
+};
+
+struct device_size {
+    unsigned long x, y, z;
 };
 
 static unsigned long device_ulong(void *device, const char *getter)
@@ -77,6 +86,15 @@ static void metal_limits_tests(pl_metal mtl, struct expected exp)
     uint32_t max_tex_dim = exp.apple_family >= LARGE_TEX_DIM_FAMILY
                          ? MAX_TEX_DIM_LARGE : MAX_TEX_DIM;
     size_t max_buf = device_ulong(mtl->device, "maxBufferLength");
+    size_t max_shmem = device_ulong(mtl->device, "maxThreadgroupMemoryLength");
+    struct device_size sizes = ((struct device_size (*)(id, SEL)) objc_msgSend)(
+        (id) mtl->device, sel_registerName("maxThreadsPerThreadgroup"));
+    uint32_t group_size[] = { sizes.x, sizes.y, sizes.z };
+    if (exp.apple_family == APPLE5) {
+        max_shmem = PL_MIN(max_shmem, APPLE5_MAX_SHMEM);
+        for (int i = 0; i < PL_ARRAY_SIZE(group_size); i++)
+            group_size[i] = PL_MIN(group_size[i], APPLE5_MAX_THREADS);
+    }
 
     REQUIRE(lim->thread_safe);
     REQUIRE(lim->callbacks);
@@ -92,12 +110,22 @@ static void metal_limits_tests(pl_metal mtl, struct expected exp)
     REQUIRE_CMP(lim->max_buf_size, ==, max_buf, "zu");
     REQUIRE_CMP(lim->max_ubo_size, ==, max_buf, "zu");
     REQUIRE_CMP(lim->max_vbo_size, ==, max_buf, "zu");
-    REQUIRE_CMP(lim->max_ssbo_size, ==, 0, "zu");
+    REQUIRE_CMP(lim->max_ssbo_size, ==, max_buf, "zu");
     REQUIRE_CMP(lim->max_buffer_texels, ==, 0, PRIu64);
+    REQUIRE_CMP(lim->fragment_queues, ==, 1, "d");
+    REQUIRE_CMP(lim->compute_queues, ==, 1, "d");
 
     REQUIRE_CMP(gpu->glsl.version, ==, 450, "d");
     REQUIRE(gpu->glsl.vulkan);
-    REQUIRE(!gpu->glsl.compute);
+    REQUIRE(gpu->glsl.compute);
+    REQUIRE_CMP(gpu->glsl.subgroup_size, ==, 0, "d");
+    REQUIRE_CMP(gpu->glsl.max_shmem_size, ==, max_shmem, "zu");
+    REQUIRE_CMP(gpu->glsl.max_group_threads, ==,
+                PL_MAX3(group_size[0], group_size[1], group_size[2]), PRIu32);
+    for (int i = 0; i < PL_ARRAY_SIZE(group_size); i++) {
+        REQUIRE_CMP(gpu->glsl.max_group_size[i], ==, group_size[i], PRIu32);
+        REQUIRE_CMP(lim->max_dispatch[i], ==, INT_MAX, PRIu32);
+    }
 
     REQUIRE(PL_ISPOT(lim->align_tex_xfer_pitch));
     REQUIRE(PL_ISPOT(lim->align_tex_xfer_offset));
@@ -114,6 +142,44 @@ static void metal_limits_tests(pl_metal mtl, struct expected exp)
     REQUIRE(!gpu->export_caps.tex && !gpu->export_caps.buf && !gpu->export_caps.sync);
 }
 
+static void metal_storage_format_tests(pl_metal mtl)
+
+{
+    const char *no_write[] = { "bgr565", "a1bgr5", "abgr4", "bgr5a1" };
+    const char *tier1[] = { "r32f", "r32u", "r32i" };
+    const char *tier2[] = {
+        "rgba32f", "rgba32u", "rgba32i", "rgba16hf", "rgba16u", "rgba16i",
+        "rgba8", "rgba8u", "rgba8i", "r16hf", "r16u", "r16i", "r8", "r8u", "r8i",
+    };
+    unsigned long tier = device_ulong(mtl->device, "readWriteTextureSupport");
+    pl_gpu gpu = mtl->gpu;
+    for (int i = 0; i < gpu->num_formats; i++) {
+        pl_fmt fmt = gpu->formats[i];
+        bool storable = !fmt->emulated && (fmt->caps & PL_FMT_CAP_SAMPLEABLE);
+        for (int j = 0; j < PL_ARRAY_SIZE(no_write); j++)
+            storable &= strcmp(fmt->name, no_write[j]) != 0;
+        bool readwrite = false;
+        if (tier >= READWRITE_TIER1) {
+            for (int j = 0; j < PL_ARRAY_SIZE(tier1); j++)
+                readwrite |= strcmp(fmt->name, tier1[j]) == 0;
+        }
+        if (tier >= READWRITE_TIER2) {
+            for (int j = 0; j < PL_ARRAY_SIZE(tier2); j++)
+                readwrite |= strcmp(fmt->name, tier2[j]) == 0;
+        }
+        bool ordered = strcmp(fmt->name, "bgra8") != 0 &&
+                       strcmp(fmt->name, "bgr10a2") != 0;
+        REQUIRE_CMP(!!(fmt->caps & PL_FMT_CAP_STORABLE), ==, storable, "d");
+        REQUIRE_CMP(!!(fmt->caps & PL_FMT_CAP_READWRITE), ==, readwrite, "d");
+        REQUIRE_CMP(!!fmt->glsl_format, ==, storable && ordered, "d");
+        REQUIRE(!(fmt->caps & (PL_FMT_CAP_TEXEL_UNIFORM | PL_FMT_CAP_TEXEL_STORAGE)));
+    }
+
+    require_caps(gpu, "bgra8", PL_FMT_CAP_STORABLE, PL_FMT_CAP_READWRITE);
+    require_caps(gpu, "bgr10a2", PL_FMT_CAP_STORABLE, PL_FMT_CAP_READWRITE);
+}
+
+
 static void metal_format_tests(pl_gpu gpu, struct expected exp)
 {
     const enum pl_fmt_caps all = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR |
@@ -123,12 +189,6 @@ static void metal_format_tests(pl_gpu gpu, struct expected exp)
                                      PL_FMT_CAP_HOST_READABLE;
     const enum pl_fmt_caps not_integer = PL_FMT_CAP_LINEAR | PL_FMT_CAP_BLENDABLE |
                                          PL_FMT_CAP_BLITTABLE;
-    const enum pl_fmt_caps compute = PL_FMT_CAP_STORABLE | PL_FMT_CAP_READWRITE |
-                                     PL_FMT_CAP_TEXEL_UNIFORM | PL_FMT_CAP_TEXEL_STORAGE;
-
-    for (int i = 0; i < gpu->num_formats; i++)
-        REQUIRE_CMP(gpu->formats[i]->caps & compute, ==, 0, "x");
-
     require_caps(gpu, "rgba16hf", all, 0);
     require_caps(gpu, "r8", all, 0);
     require_caps(gpu, "rgb10a2", all, 0);
@@ -598,6 +658,8 @@ int metal_tests(void)
     metal_limits_tests(apple5, apple5_exp);
     metal_format_tests(native->gpu, native_exp);
     metal_format_tests(apple5->gpu, apple5_exp);
+    metal_storage_format_tests(native);
+    metal_storage_format_tests(apple5);
     require_caps_within(apple5->gpu, native->gpu);
 
     const struct {
@@ -621,6 +683,7 @@ int metal_tests(void)
         metal_translation_tests(gpu);
         metal_cache_tests(mtl, configs[i].max_apple_family);
         metal_snapshot_tests(mtl);
+        metal_compute_tests(mtl);
         metal_timer_tests(mtl);
         metal_emulated_format_tests(gpu);
         gpu_shader_tests(gpu);

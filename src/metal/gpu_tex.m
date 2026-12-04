@@ -35,6 +35,8 @@ static MTLTextureUsage texture_usage(const struct pl_tex_params *params)
     MTLTextureUsage usage = 0;
     if (params->sampleable)
         usage |= MTLTextureUsageShaderRead;
+    if (params->storable)
+        usage |= MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
     if (params->renderable)
         usage |= MTLTextureUsageRenderTarget;
     return usage ? usage : MTLTextureUsageShaderRead;

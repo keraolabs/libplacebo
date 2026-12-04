@@ -6,6 +6,8 @@
 #include <libplacebo/renderer.h>
 #include <libplacebo/shaders/custom.h>
 
+enum { RECORDS = 16 };
+
 static void draw(pl_dispatch dp, pl_tex target, pl_timer timer, pl_rect2d rect)
 {
     pl_shader sh = pl_dispatch_begin(dp);
@@ -187,7 +189,6 @@ static uint64_t next_duration(pl_gpu gpu, pl_timer timer)
 
 static void ring_tests(pl_metal mtl, pl_dispatch dp, pl_timer timer, pl_tex small)
 {
-    enum { RECORDS = 16 };
     pl_gpu gpu = mtl->gpu;
     pl_tex large = pl_tex_create(gpu, pl_tex_params(
         .format = small->params.format, .w = 1024, .h = 1024, .renderable = true,
@@ -335,6 +336,74 @@ static void timestamp_units_test(pl_metal mtl, id<MTLCounterSet> timestamps)
            ratio, end - start);
 }
 
+static void compute_timer_tests(pl_metal mtl, pl_timer timer)
+{
+    pl_gpu gpu = mtl->gpu;
+    const int groups = 1024;
+    pl_buf result = pl_buf_create(gpu, pl_buf_params(
+        .size = groups * 64 * sizeof(uint32_t), .storable = true,
+    ));
+    pl_pass pass = pl_pass_create(gpu, &(struct pl_pass_params) {
+        .type = PL_PASS_COMPUTE,
+        .glsl_shader = "#version 450\n"
+            "layout(local_size_x=64) in;\n"
+            "layout(std430, binding=0) writeonly buffer Result { uint data[]; };\n"
+            "void main() { data[gl_GlobalInvocationID.x] = gl_LocalInvocationID.x; }\n",
+        .descriptors = &(struct pl_desc) {
+            .name = "Result", .type = PL_DESC_BUF_STORAGE, .access = PL_DESC_ACCESS_WRITEONLY,
+        },
+        .num_descriptors = 1,
+    });
+    REQUIRE(result && pass);
+    struct pl_pass_run_params params = {
+        .pass = pass, .compute_groups = { groups, 1, 1 }, .timer = timer,
+        .desc_bindings = &(struct pl_desc_binding) { .object = result },
+    };
+
+    void *gate = gate_close(mtl);
+    pl_pass_run(gpu, &params);
+    pl_gpu_flush(gpu);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+    REQUIRE(pl_buf_poll(gpu, result, 0));
+
+    id<MTLDevice> device = (__bridge id<MTLDevice>) mtl->device;
+    MTLTimestamp cpu_start, gpu_start, cpu_end, gpu_end;
+    [device sampleTimestamps:&cpu_start gpuTimestamp:&gpu_start];
+    gate_open(gate);
+    pl_gpu_finish(gpu);
+    [device sampleTimestamps:&cpu_end gpuTimestamp:&gpu_end];
+    uint64_t duration = next_duration(gpu, timer);
+    REQUIRE(cpu_end > cpu_start && gpu_end > gpu_start);
+    REQUIRE_CMP(duration, <=, gpu_end - gpu_start, PRIu64);
+    double ratio = (double) (cpu_end - cpu_start) / (gpu_end - gpu_start);
+    REQUIRE_CMP(ratio, >, 0.99, "f");
+    REQUIRE_CMP(ratio, <, 1.01, "f");
+    printf("Metal compute timestamp counters: %.6f ns/tick, dispatch %"PRIu64" ns\n",
+           ratio, duration);
+
+    for (int i = 1; i < RECORDS; i++)
+        pl_pass_run(gpu, &params);
+    pl_gpu_finish(gpu);
+    for (int i = 1; i < RECORDS; i++)
+        next_duration(gpu, timer);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+
+    gate = gate_close(mtl);
+    for (int i = 0; i < PL_ARRAY_SIZE(params.compute_groups); i++) {
+        int count = params.compute_groups[i];
+        params.compute_groups[i] = 0;
+        pl_pass_run(gpu, &params);
+        params.compute_groups[i] = count;
+    }
+    REQUIRE(!pl_buf_poll(gpu, result, 0));
+    gate_open(gate);
+    pl_gpu_finish(gpu);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+
+    pl_pass_destroy(gpu, &pass);
+    pl_buf_destroy(gpu, &result);
+}
+
 void metal_timer_tests(pl_metal mtl)
 {
     @autoreleasepool {
@@ -346,6 +415,7 @@ void metal_timer_tests(pl_metal mtl)
             return;
 
         timestamp_units_test(mtl, timestamps);
+        compute_timer_tests(mtl, timer);
         pl_tex target = create_rgba8(gpu);
         pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
 

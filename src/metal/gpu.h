@@ -32,10 +32,14 @@
 // Largest size of data set with `setVertexBytes` and `setFragmentBytes`
 #define METAL_MAX_SET_BYTES 4096
 
+// Alignment of MSL buffer argument structs
+#define MSL_STRUCT_ALIGN 16
+
 // Device capabilities, capped by `pl_metal_params.max_apple_family`
 struct metal_caps {
     int apple_family;       // highest supported MTLGPUFamilyApple<n>
     bool float32_filtering; // MTLDevice.supports32BitFloatFiltering
+    MTLReadWriteTextureTier readwrite_tier;
 };
 
 // Returns NULL if the device does not support METAL_MIN_APPLE_FAMILY, or

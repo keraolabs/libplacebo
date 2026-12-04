@@ -38,11 +38,13 @@
 static const char *stage_names[METAL_STAGES] = {
     [GLSL_SHADER_VERTEX]   = "vertex",
     [GLSL_SHADER_FRAGMENT] = "fragment",
+    [GLSL_SHADER_COMPUTE]  = "compute",
 };
 
 static const SpvExecutionModel stage_models[METAL_STAGES] = {
     [GLSL_SHADER_VERTEX]   = SpvExecutionModelVertex,
     [GLSL_SHADER_FRAGMENT] = SpvExecutionModelFragment,
+    [GLSL_SHADER_COMPUTE]  = SpvExecutionModelGLCompute,
 };
 
 static const spvc_msl_platform spvc_platforms[] = {
@@ -94,16 +96,19 @@ void metal_set_msl_target(pl_gpu gpu, struct metal_msl_target target)
 static bool assign_bindings(pl_gpu gpu, const struct pl_pass_params *params,
                             struct metal_binding *bindings)
 {
-    int buffers = FIRST_UBO_INDEX, textures = 0, samplers = 0;
+    int buffers = FIRST_DESC_BUFFER_INDEX, textures = 0, samplers = 0;
     for (int i = 0; i < params->num_descriptors; i++) {
         struct metal_binding *b = &bindings[i];
         switch (params->descriptors[i].type) {
         case PL_DESC_BUF_UNIFORM:
+        case PL_DESC_BUF_STORAGE:
             b->index = buffers++;
             break;
         case PL_DESC_SAMPLED_TEX:
+        case PL_DESC_STORAGE_IMG:
             b->index = textures++;
-            b->sampler = samplers++;
+            if (params->descriptors[i].type == PL_DESC_SAMPLED_TEX)
+                b->sampler = samplers++;
             break;
         default:
             PL_ERR(gpu, "Metal: descriptor '%s' has an unsupported type",
@@ -224,6 +229,12 @@ static bool spirv_to_msl(pl_gpu gpu, const struct pl_pass_params *params, void *
 
     SC(spvc_compiler_compile(comp, &msl));
     reflect_usage(params, comp, stage, shaders);
+    if (stage == GLSL_SHADER_COMPUTE) {
+        for (int i = 0; i < PL_ARRAY_SIZE(shaders->local_size); i++) {
+            shaders->local_size[i] = spvc_compiler_get_execution_mode_argument_by_index(
+                comp, SpvExecutionModeLocalSize, i);
+        }
+    }
     *out = (struct metal_msl) {
         .source = pl_strdup0(alloc, pl_str0(msl)),
         .entry = pl_strdup0(alloc, pl_str0(
@@ -265,7 +276,7 @@ static uint64_t cache_key(pl_gpu gpu, const struct pl_pass_params *params)
 {
     struct pl_mtl *p = PL_PRIV(gpu);
     uint64_t key = CACHE_KEY_METAL_MSL;
-    for (int s = 0; s < METAL_STAGES; s++) {
+    for (int s = 0; s < METAL_RASTER_STAGES; s++) {
         pl_hash_merge(&key, s);
         pl_hash_merge(&key, pl_str0_hash(stage_glsl(params, s)));
     }
@@ -301,17 +312,17 @@ static bool parse_entry(const struct pl_pass_params *params, pl_str data, void *
     memcpy(&header, data.buf, sizeof(header));
     data = pl_str_drop(data, sizeof(header));
     if (header.num_descriptors != params->num_descriptors ||
-        data.len < header.num_descriptors || (header.pushc_stages & ~STAGE_ALL))
+        data.len < header.num_descriptors || (header.pushc_stages & ~STAGE_RASTER))
         return false;
 
     const uint8_t *stages = data.buf;
     for (int i = 0; i < params->num_descriptors; i++) {
-        if (stages[i] & ~STAGE_ALL)
+        if (stages[i] & ~STAGE_RASTER)
             return false;
     }
 
     data = pl_str_drop(data, header.num_descriptors);
-    for (int s = 0; s < METAL_STAGES; s++) {
+    for (int s = 0; s < METAL_RASTER_STAGES; s++) {
         msl[s].source = take_string(&data, alloc);
         msl[s].entry = take_string(&data, alloc);
         if (!msl[s].source || !msl[s].entry)
@@ -371,7 +382,7 @@ static void store_cached(pl_gpu gpu, const struct pl_pass_params *params,
         const uint8_t stages = shaders->bindings[i].stages;
         pl_str_append_raw(NULL, &data, &stages, sizeof(stages));
     }
-    for (int s = 0; s < METAL_STAGES; s++) {
+    for (int s = 0; s < METAL_RASTER_STAGES; s++) {
         append_string(&data, msl[s].source);
         append_string(&data, msl[s].entry);
     }
@@ -383,10 +394,14 @@ static void store_cached(pl_gpu gpu, const struct pl_pass_params *params,
 static bool get_msl(pl_gpu gpu, const struct pl_pass_params *params, void *alloc,
                     struct metal_shaders *out, struct metal_msl msl[METAL_STAGES])
 {
+    if (params->type == PL_PASS_COMPUTE)
+        return translate(gpu, params, alloc, GLSL_SHADER_COMPUTE, out,
+                         &msl[GLSL_SHADER_COMPUTE]);
+
     if (load_cached(gpu, params, alloc, out, msl))
         return true;
 
-    for (int s = 0; s < METAL_STAGES; s++) {
+    for (int s = 0; s < METAL_RASTER_STAGES; s++) {
         if (!translate(gpu, params, alloc, s, out, &msl[s]))
             return false;
     }
@@ -434,11 +449,14 @@ bool metal_compile_shaders(pl_gpu gpu, const struct pl_pass_params *params,
     bool ok = assign_bindings(gpu, params, out->bindings) &&
               get_msl(gpu, params, tmp, out, msl);
 
-    for (int s = 0; ok && s < METAL_STAGES; s++) {
+    bool compute = params->type == PL_PASS_COMPUTE;
+    int first = compute ? GLSL_SHADER_COMPUTE : GLSL_SHADER_VERTEX;
+    int end = compute ? METAL_STAGES : METAL_RASTER_STAGES;
+    for (int s = first; ok && s < end; s++) {
         out->functions[s] = build_function(gpu, s, msl[s]);
         ok = out->functions[s];
     }
-    if (ok)
+    if (ok && !compute)
         store_cached(gpu, params, out, msl);
 
     pl_free(tmp);

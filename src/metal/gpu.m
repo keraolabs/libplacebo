@@ -17,6 +17,8 @@
 
 #include "formats.h"
 
+#include <limits.h>
+
 // Highest Apple GPU family named by the SDK
 #define METAL_MAX_APPLE_FAMILY 11
 
@@ -27,6 +29,8 @@
 #define METAL_MAX_TEX_DIM_LARGE     32768
 #define METAL_MAX_TEX_3D_DIM        2048
 #define METAL_VERTEX_STRIDE_ALIGN   1
+#define METAL_APPLE5_MAX_SHMEM      (32 * 1024)
+#define METAL_APPLE5_MAX_THREADS    1024
 
 // Metal Shading Language specification
 #define METAL_MIN_GATHER_OFFSET     (-8)
@@ -58,14 +62,29 @@ static struct metal_caps query_caps(id<MTLDevice> device, int max_apple_family)
     return (struct metal_caps) {
         .apple_family = family,
         .float32_filtering = float32_filtering,
+        .readwrite_tier = device.readWriteTextureSupport,
     };
 }
 
-static struct pl_glsl_version metal_glsl(void)
+static struct pl_glsl_version metal_glsl(id<MTLDevice> device, struct metal_caps caps)
 {
+    MTLSize max_threads = device.maxThreadsPerThreadgroup;
+    size_t max_shmem = device.maxThreadgroupMemoryLength;
+    if (caps.apple_family == METAL_MIN_APPLE_FAMILY) {
+        max_shmem = PL_MIN(max_shmem, METAL_APPLE5_MAX_SHMEM);
+        max_threads.width = PL_MIN(max_threads.width, METAL_APPLE5_MAX_THREADS);
+        max_threads.height = PL_MIN(max_threads.height, METAL_APPLE5_MAX_THREADS);
+        max_threads.depth = PL_MIN(max_threads.depth, METAL_APPLE5_MAX_THREADS);
+    }
+
     return (struct pl_glsl_version) {
         .version = METAL_GLSL_VERSION,
         .vulkan = true,
+        .compute = true,
+        .max_shmem_size = max_shmem,
+        .max_group_threads = PL_MAX3(max_threads.width, max_threads.height,
+                                     max_threads.depth),
+        .max_group_size = { max_threads.width, max_threads.height, max_threads.depth },
         .min_gather_offset = METAL_MIN_GATHER_OFFSET,
         .max_gather_offset = METAL_MAX_GATHER_OFFSET,
     };
@@ -84,6 +103,7 @@ static struct pl_gpu_limits metal_limits(id<MTLDevice> device, struct metal_caps
         .callbacks           = true,
         .max_buf_size        = max_buf,
         .max_ubo_size        = max_buf,
+        .max_ssbo_size       = max_buf,
         .max_vbo_size        = max_buf,
         .max_mapped_size     = max_buf,
         .max_mapped_vram     = unified ? max_buf : 0,
@@ -97,6 +117,8 @@ static struct pl_gpu_limits metal_limits(id<MTLDevice> device, struct metal_caps
         .max_pushc_size      = METAL_MAX_SET_BYTES,
         .align_vertex_stride = METAL_VERTEX_STRIDE_ALIGN,
         .fragment_queues     = 1,
+        .compute_queues      = 1,
+        .max_dispatch        = { INT_MAX, INT_MAX, INT_MAX },
     };
 }
 
@@ -191,7 +213,7 @@ pl_gpu pl_gpu_create_metal(pl_log log, pl_metal mtl, id<MTLDevice> device,
     p->next_seq = 1;
 
     gpu->log = log;
-    gpu->glsl = metal_glsl();
+    gpu->glsl = metal_glsl(device, caps);
     gpu->limits = metal_limits(device, caps);
     gpu->import_caps.tex = PL_HANDLE_IOSURFACE;
     metal_setup_formats(gpu);

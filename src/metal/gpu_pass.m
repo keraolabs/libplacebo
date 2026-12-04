@@ -17,13 +17,17 @@
 
 #include "formats.h"
 
-// Alignment of the structs MSL declares for push constant and uniform blocks
-#define MSL_STRUCT_ALIGN 16
-
 struct pl_pass_mtl {
-    id<MTLRenderPipelineState> pipeline;
+    id<MTLRenderPipelineState> render_pipeline;
+    id<MTLComputePipelineState> compute_pipeline;
+    MTLSize local_size;
     struct metal_binding *bindings; // one per `params.descriptors` entry
     enum metal_stage_bits pushc_stages;
+};
+
+struct metal_encoder {
+    id<MTLRenderCommandEncoder> render;
+    id<MTLComputeCommandEncoder> compute;
 };
 
 bool metal_pass_init(pl_gpu gpu)
@@ -100,8 +104,9 @@ static void set_blending(MTLRenderPipelineColorAttachmentDescriptor *color,
     color.destinationAlphaBlendFactor = factors[blend->dst_alpha];
 }
 
-static id<MTLRenderPipelineState> build_pipeline(pl_gpu gpu, const struct pl_pass_params *params,
-                                                 id<MTLFunction> vs, id<MTLFunction> fs)
+static id<MTLRenderPipelineState> build_render_pipeline(pl_gpu gpu,
+                                                       const struct pl_pass_params *params,
+                                                       id<MTLFunction> vs, id<MTLFunction> fs)
 {
     struct pl_mtl *p = PL_PRIV(gpu);
     MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
@@ -123,11 +128,42 @@ static id<MTLRenderPipelineState> build_pipeline(pl_gpu gpu, const struct pl_pas
     return pipeline;
 }
 
+static id<MTLComputePipelineState> build_compute_pipeline(pl_gpu gpu, id<MTLFunction> fn,
+                                                         const uint32_t local_size[3])
+{
+    struct pl_mtl *p = PL_PRIV(gpu);
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline =
+        [p->device newComputePipelineStateWithFunction:fn error:&error];
+    if (!pipeline) {
+        PL_ERR(gpu, "Metal: failed creating a compute pipeline: %s",
+               error ? error.localizedDescription.UTF8String : "no error");
+        return nil;
+    }
+
+    NSUInteger limit = pipeline.maxTotalThreadsPerThreadgroup;
+    limit = PL_MIN(limit, gpu->glsl.max_group_threads);
+    uint64_t threads = 1;
+    for (int i = 0; i < 3; i++) {
+        threads *= local_size[i];
+        if (!local_size[i] || local_size[i] > gpu->glsl.max_group_size[i] ||
+            threads > limit)
+        {
+            PL_ERR(gpu, "Metal: invalid compute workgroup size %"PRIu32"x%"PRIu32"x%"PRIu32,
+                   local_size[0], local_size[1], local_size[2]);
+            return nil;
+        }
+    }
+
+    return pipeline;
+}
+
 void metal_pass_destroy(pl_gpu gpu, pl_pass pass)
 {
     @autoreleasepool {
         struct pl_pass_mtl *pass_mtl = PL_PRIV(pass);
-        pass_mtl->pipeline = nil;
+        pass_mtl->render_pipeline = nil;
+        pass_mtl->compute_pipeline = nil;
         pl_free((void *) pass);
     }
 }
@@ -138,7 +174,6 @@ pl_pass metal_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
         if (!metal_gpu_usable(gpu))
             return NULL;
 
-        pl_assert(params->type == PL_PASS_RASTER);
         struct pl_pass_t *pass = pl_zalloc_obj(NULL, pass, struct pl_pass_mtl);
         pass->params = pl_pass_params_copy(pass, params);
         struct pl_pass_mtl *pass_mtl = PL_PRIV(pass);
@@ -148,11 +183,20 @@ pl_pass metal_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
 
         pass_mtl->bindings = shaders.bindings;
         pass_mtl->pushc_stages = shaders.pushc_stages;
-        pass_mtl->pipeline = build_pipeline(gpu, params,
-                                            shaders.functions[GLSL_SHADER_VERTEX],
-                                            shaders.functions[GLSL_SHADER_FRAGMENT]);
-        if (!pass_mtl->pipeline)
-            goto error;
+        if (params->type == PL_PASS_COMPUTE) {
+            pass_mtl->compute_pipeline = build_compute_pipeline(
+                gpu, shaders.functions[GLSL_SHADER_COMPUTE], shaders.local_size);
+            if (!pass_mtl->compute_pipeline)
+                goto error;
+            pass_mtl->local_size = MTLSizeMake(shaders.local_size[0], shaders.local_size[1],
+                                               shaders.local_size[2]);
+        } else {
+            pass_mtl->render_pipeline = build_render_pipeline(
+                gpu, params, shaders.functions[GLSL_SHADER_VERTEX],
+                shaders.functions[GLSL_SHADER_FRAGMENT]);
+            if (!pass_mtl->render_pipeline)
+                goto error;
+        }
 
         return pass;
 
@@ -162,44 +206,57 @@ error:
     }
 }
 
-static void set_buffer(id<MTLRenderCommandEncoder> enc, enum metal_stage_bits stages,
+static void set_buffer(struct metal_encoder enc, enum metal_stage_bits stages,
                        struct metal_slice slice, int index)
 {
     if (stages & STAGE_VERTEX)
-        [enc setVertexBuffer:slice.buf offset:slice.offset atIndex:index];
+        [enc.render setVertexBuffer:slice.buf offset:slice.offset atIndex:index];
     if (stages & STAGE_FRAGMENT)
-        [enc setFragmentBuffer:slice.buf offset:slice.offset atIndex:index];
+        [enc.render setFragmentBuffer:slice.buf offset:slice.offset atIndex:index];
+    if (stages & STAGE_COMPUTE)
+        [enc.compute setBuffer:slice.buf offset:slice.offset atIndex:index];
 }
 
-static void set_texture(id<MTLRenderCommandEncoder> enc, enum metal_stage_bits stages,
-                        id<MTLTexture> tex, id<MTLSamplerState> sampler,
+static void set_texture(struct metal_encoder enc, id<MTLTexture> tex,
+                        id<MTLSamplerState> sampler,
                         const struct metal_binding *b)
 {
-    if (stages & STAGE_VERTEX) {
-        [enc setVertexTexture:tex atIndex:b->index];
-        [enc setVertexSamplerState:sampler atIndex:b->sampler];
+    if (b->stages & STAGE_VERTEX) {
+        [enc.render setVertexTexture:tex atIndex:b->index];
+        if (sampler)
+            [enc.render setVertexSamplerState:sampler atIndex:b->sampler];
     }
-    if (stages & STAGE_FRAGMENT) {
-        [enc setFragmentTexture:tex atIndex:b->index];
-        [enc setFragmentSamplerState:sampler atIndex:b->sampler];
+    if (b->stages & STAGE_FRAGMENT) {
+        [enc.render setFragmentTexture:tex atIndex:b->index];
+        if (sampler)
+            [enc.render setFragmentSamplerState:sampler atIndex:b->sampler];
+    }
+    if (b->stages & STAGE_COMPUTE) {
+        [enc.compute setTexture:tex atIndex:b->index];
+        if (sampler)
+            [enc.compute setSamplerState:sampler atIndex:b->sampler];
     }
 }
 
-static void set_push_constants(id<MTLRenderCommandEncoder> enc, pl_pass pass,
+static void set_push_constants(struct metal_encoder enc, pl_pass pass,
                                const void *data)
 {
     const struct pl_pass_mtl *pass_mtl = PL_PRIV(pass);
     size_t size = PL_ALIGN2(pass->params.push_constants_size, MSL_STRUCT_ALIGN);
     if (pass_mtl->pushc_stages & STAGE_VERTEX)
-        [enc setVertexBytes:data length:size atIndex:PUSHC_BUFFER_INDEX];
+        [enc.render setVertexBytes:data length:size atIndex:PUSHC_BUFFER_INDEX];
     if (pass_mtl->pushc_stages & STAGE_FRAGMENT)
-        [enc setFragmentBytes:data length:size atIndex:PUSHC_BUFFER_INDEX];
+        [enc.render setFragmentBytes:data length:size atIndex:PUSHC_BUFFER_INDEX];
+    if (pass_mtl->pushc_stages & STAGE_COMPUTE)
+        [enc.compute setBytes:data length:size atIndex:PUSHC_BUFFER_INDEX];
 }
 
 static bool prepare_uniform_buffers(pl_gpu gpu, struct metal_cmd *cmd,
                                     const struct pl_pass_run_params *params,
                                     struct metal_slice *buffers)
 {
+    const struct pl_mtl *p = PL_PRIV(gpu);
+    uint64_t completed_seq = atomic_load(&p->completed_seq);
     pl_pass pass = params->pass;
     const struct pl_pass_mtl *pass_mtl = PL_PRIV(pass);
 
@@ -210,6 +267,9 @@ static bool prepare_uniform_buffers(pl_gpu gpu, struct metal_cmd *cmd,
 
         pl_buf buf = params->desc_bindings[i].object;
         const struct pl_buf_mtl *buf_mtl = PL_PRIV(buf);
+        if (atomic_load(&buf_mtl->last_use) > completed_seq)
+            continue;
+
         buffers[b->index] = metal_cmd_copy(gpu, cmd, buf_mtl->buf.contents,
                                             buf->params.size);
         if (!buffers[b->index].buf)
@@ -219,7 +279,7 @@ static bool prepare_uniform_buffers(pl_gpu gpu, struct metal_cmd *cmd,
 }
 
 static void bind_descriptors(pl_gpu gpu, struct metal_cmd *cmd,
-                             id<MTLRenderCommandEncoder> enc,
+                             struct metal_encoder enc,
                              const struct pl_pass_run_params *params,
                              const struct metal_slice *buffers)
 {
@@ -233,14 +293,32 @@ static void bind_descriptors(pl_gpu gpu, struct metal_cmd *cmd,
         if (!b->stages)
             continue;
 
-        if (pass->params.descriptors[i].type == PL_DESC_BUF_UNIFORM) {
-            set_buffer(enc, b->stages, buffers[b->index], b->index);
-        } else {
+        enum pl_desc_type type = pass->params.descriptors[i].type;
+        switch (type) {
+        case PL_DESC_BUF_UNIFORM:
+        case PL_DESC_BUF_STORAGE: {
+            struct metal_slice slice = buffers[b->index];
+            if (!slice.buf) {
+                pl_buf buf = db.object;
+                struct pl_buf_mtl *buf_mtl = PL_PRIV(buf);
+                slice = (struct metal_slice) { buf_mtl->buf, 0 };
+                metal_cmd_use(cmd, &buf_mtl->last_use);
+            }
+            set_buffer(enc, b->stages, slice, b->index);
+            break;
+        }
+        case PL_DESC_SAMPLED_TEX:
+        case PL_DESC_STORAGE_IMG: {
             pl_tex tex = db.object;
             struct pl_tex_mtl *tex_mtl = PL_PRIV(tex);
-            set_texture(enc, b->stages, tex_mtl->tex,
-                        p->samplers[db.sample_mode][db.address_mode], b);
+            id<MTLSamplerState> sampler = type == PL_DESC_SAMPLED_TEX
+                                       ? p->samplers[db.sample_mode][db.address_mode] : nil;
+            set_texture(enc, tex_mtl->tex, sampler, b);
             metal_cmd_use(cmd, &tex_mtl->last_use);
+            break;
+        }
+        default:
+            pl_unreachable();
         }
     }
 }
@@ -303,26 +381,17 @@ static void draw(struct metal_cmd *cmd, id<MTLRenderCommandEncoder> enc,
     }
 }
 
-static void encode_pass(pl_gpu gpu, struct metal_cmd *cmd,
-                        const struct pl_pass_run_params *params)
+static void encode_draw(pl_gpu gpu, struct metal_cmd *cmd,
+                        const struct pl_pass_run_params *params,
+                        const struct metal_slice *buffers, const void *push_constants)
 {
     pl_pass pass = params->pass;
     const struct pl_pass_mtl *pass_mtl = PL_PRIV(pass);
     struct pl_tex_mtl *target = PL_PRIV(params->target);
-    struct metal_slice buffers[METAL_MAX_BUFFERS] = {0};
     struct metal_slice vertices, indices = {0};
-    if (!prepare_uniform_buffers(gpu, cmd, params, buffers) ||
-        !prepare_vertices(gpu, cmd, params, &vertices, &indices))
-    {
+    if (!prepare_vertices(gpu, cmd, params, &vertices, &indices)) {
         PL_ERR(gpu, "Metal: failed preparing a pass, dropping its draw");
         return;
-    }
-
-    uint8_t push_constants[METAL_MAX_SET_BYTES];
-    if (pass_mtl->pushc_stages) {
-        size_t size = pass->params.push_constants_size;
-        memcpy(push_constants, params->push_constants, size);
-        memset(push_constants + size, 0, PL_ALIGN2(size, MSL_STRUCT_ALIGN) - size);
     }
 
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -348,7 +417,7 @@ static void encode_pass(pl_gpu gpu, struct metal_cmd *cmd,
     }
 
     pl_rect2d vp = params->viewport, sc = params->scissors;
-    [enc setRenderPipelineState:pass_mtl->pipeline];
+    [enc setRenderPipelineState:pass_mtl->render_pipeline];
     [enc setViewport:(MTLViewport) {
         .originX = vp.x0, .originY = vp.y0,
         .width = pl_rect_w(vp), .height = pl_rect_h(vp),
@@ -358,45 +427,86 @@ static void encode_pass(pl_gpu gpu, struct metal_cmd *cmd,
         .x = sc.x0, .y = sc.y0,
         .width = pl_rect_w(sc), .height = pl_rect_h(sc),
     }];
-    set_push_constants(enc, pass, push_constants);
-    bind_descriptors(gpu, cmd, enc, params, buffers);
+    struct metal_encoder encoder = { .render = enc };
+    set_push_constants(encoder, pass, push_constants);
+    bind_descriptors(gpu, cmd, encoder, params, buffers);
     draw(cmd, enc, params, vertices, indices);
     [enc endEncoding];
 
     if (sample.buffer)
         metal_timer_end(cmd, params->timer, sample, METAL_TIMER_RENDER);
     metal_cmd_use(cmd, &target->last_use);
-    metal_cmd_retain(cmd, pass_mtl->pipeline);
+    metal_cmd_retain(cmd, pass_mtl->render_pipeline);
 }
 
-// Waits until the GPU is done with the uniform buffers, whose contents are
-// copied at encode time
-static void wait_uniform_buffers(pl_gpu gpu, const struct pl_pass_run_params *params)
+static void encode_dispatch(pl_gpu gpu, struct metal_cmd *cmd,
+                            const struct pl_pass_run_params *params,
+                            const struct metal_slice *buffers, const void *push_constants)
 {
-    const struct pl_pass_params *pass_params = &params->pass->params;
-    for (int i = 0; i < pass_params->num_descriptors; i++) {
-        if (pass_params->descriptors[i].type != PL_DESC_BUF_UNIFORM)
-            continue;
-        pl_buf buf = params->desc_bindings[i].object;
-        struct pl_buf_mtl *buf_mtl = PL_PRIV(buf);
-        while (metal_poll(gpu, &buf_mtl->last_use, UINT64_MAX))
-            ;
+    pl_pass pass = params->pass;
+    const struct pl_pass_mtl *pass_mtl = PL_PRIV(pass);
+    struct metal_timer_sample sample = metal_timer_begin(gpu, params->timer);
+    id<MTLComputeCommandEncoder> enc;
+    if (sample.buffer) {
+        MTLComputePassDescriptor *desc = [MTLComputePassDescriptor computePassDescriptor];
+        MTLComputePassSampleBufferAttachmentDescriptor *attachment =
+            desc.sampleBufferAttachments[0];
+        attachment.sampleBuffer = sample.buffer;
+        attachment.startOfEncoderSampleIndex = sample.index;
+        attachment.endOfEncoderSampleIndex = sample.index + 1;
+        enc = [cmd->buf computeCommandEncoderWithDescriptor:desc];
+    } else {
+        enc = [cmd->buf computeCommandEncoder];
     }
+    if (!enc) {
+        PL_ERR(gpu, "Metal: failed creating compute command encoder");
+        return;
+    }
+
+    [enc setComputePipelineState:pass_mtl->compute_pipeline];
+    struct metal_encoder encoder = { .compute = enc };
+    set_push_constants(encoder, pass, push_constants);
+    bind_descriptors(gpu, cmd, encoder, params, buffers);
+    const int *groups = params->compute_groups;
+    [enc dispatchThreadgroups:MTLSizeMake(groups[0], groups[1], groups[2])
+        threadsPerThreadgroup:pass_mtl->local_size];
+    [enc endEncoding];
+    if (sample.buffer)
+        metal_timer_end(cmd, params->timer, sample, METAL_TIMER_ENCODER);
+    metal_cmd_retain(cmd, pass_mtl->compute_pipeline);
 }
 
 void metal_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
 {
     @autoreleasepool {
-        if (!metal_gpu_usable(gpu))
+        bool compute = params->pass->params.type == PL_PASS_COMPUTE;
+        const int *groups = params->compute_groups;
+        if (compute && (!groups[0] || !groups[1] || !groups[2]))
             return;
 
-        wait_uniform_buffers(gpu, params);
+        if (!metal_gpu_usable(gpu))
+            return;
 
         struct metal_cmd *cmd = metal_cmd_begin(gpu);
         if (!cmd)
             return;
 
-        encode_pass(gpu, cmd, params);
+        const struct pl_pass_mtl *pass_mtl = PL_PRIV(params->pass);
+        struct metal_slice buffers[METAL_MAX_BUFFERS] = {0};
+        uint8_t push_constants[METAL_MAX_SET_BYTES];
+        if (pass_mtl->pushc_stages) {
+            size_t size = params->pass->params.push_constants_size;
+            memcpy(push_constants, params->push_constants, size);
+            memset(push_constants + size, 0, PL_ALIGN2(size, MSL_STRUCT_ALIGN) - size);
+        }
+
+        if (!prepare_uniform_buffers(gpu, cmd, params, buffers)) {
+            PL_ERR(gpu, "Metal: failed preparing uniform buffers, dropping the pass");
+        } else if (compute) {
+            encode_dispatch(gpu, cmd, params, buffers, push_constants);
+        } else {
+            encode_draw(gpu, cmd, params, buffers, push_constants);
+        }
         metal_cmd_end(gpu, cmd);
     }
 }
