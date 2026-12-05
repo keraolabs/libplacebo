@@ -3,6 +3,7 @@
 
 #include <libplacebo/renderer.h>
 #include <libplacebo/utils/upload.h>
+#include <unistd.h>
 
 #define FRAME_W         37
 #define FRAME_H         23
@@ -431,6 +432,65 @@ static void compute_cache_test(struct cache_test *t)
     }
 }
 
+static void compute_file_cache_test(struct cache_test *t)
+{
+    char *dir = pl_asprintf(NULL, "%s/libplacebo-metal-cache-XXXXXX",
+                            PL_DEF(getenv("TMPDIR"), "/tmp"));
+    REQUIRE(mkdtemp(dir));
+    const char *prefix = pl_asprintf(dir, "%s/", dir);
+    struct pl_cache_params params = {
+        .log = t->log,
+        .get = pl_cache_get_file,
+        .set = pl_cache_set_file,
+        .priv = (void *) prefix,
+    };
+
+    pl_cache cache = load_saved_cache(t);
+    struct damaged_entries entries = {0};
+    pl_cache_iterate(cache, copy_msl_entry, &entries);
+    REQUIRE_CMP(entries.num, ==, 1, "d");
+    pl_cache_obj *obj = &entries.objs[0];
+    uint64_t key = obj->key;
+    REQUIRE_CMP(obj->size, >, sizeof(uint32_t[3]), "zu");
+    memset(obj->data, 0, sizeof(uint32_t));
+    pl_cache_set_file(params.priv, *obj);
+    pl_cache_obj_free(obj);
+    pl_cache_destroy(&cache);
+
+    for (int misses = 1; misses >= 0; misses--) {
+        cache = pl_cache_create(&params);
+        pl_metal mtl = create_gpu(t, cache);
+        uint32_t out[COMPUTE_VALUES];
+        run_compute_workload(mtl->gpu, out);
+        REQUIRE_CMP(t->count.glslang, ==, misses, "d");
+        REQUIRE_CMP(t->count.spirv_cross, ==, misses, "d");
+        REQUIRE_CMP(t->count.warnings, ==, misses, "d");
+        destroy_gpu(t, &mtl, &cache);
+    }
+
+    pl_cache_set_file(params.priv, (pl_cache_obj) { .key = key });
+    REQUIRE_CMP(rmdir(dir), ==, 0, "d");
+    pl_free(dir);
+}
+
+static void invalid_compute_cache_test(struct cache_test *t)
+{
+    pl_cache cache = pl_cache_create(pl_cache_params(.log = t->log));
+    pl_metal mtl = create_gpu(t, cache);
+    pl_gpu gpu = mtl->gpu;
+    REQUIRE(!pl_pass_create(gpu, &(struct pl_pass_params) {
+        .type = PL_PASS_COMPUTE,
+        .glsl_shader = "#version 450\n"
+            "layout(local_size_x=16, local_size_y=16, local_size_z=8) in;\n"
+            "void main() {}\n",
+    }));
+    REQUIRE(!pl_gpu_is_failed(gpu));
+    REQUIRE_CMP(t->count.invalid_workgroups, ==, 1, "d");
+    REQUIRE_CMP(pl_cache_objects(cache), ==, 0, "d");
+    pl_metal_destroy(&mtl);
+    pl_cache_destroy(&cache);
+}
+
 static void require_invalid_cached_size(struct cache_test *t, const uint32_t local_size[3])
 {
     pl_cache cache = load_saved_cache(t);
@@ -445,6 +505,7 @@ static void require_invalid_cached_size(struct cache_test *t, const uint32_t loc
 
     pl_metal mtl = create_gpu(t, cache);
     REQUIRE(!pl_pass_create(mtl->gpu, &compute_params));
+    REQUIRE_CMP(pl_cache_objects(cache), ==, 0, "d");
     REQUIRE_CMP(t->count.invalid_workgroups, ==, 1, "d");
     REQUIRE_CMP(t->count.glslang, ==, 0, "d");
     REQUIRE_CMP(t->count.spirv_cross, ==, 0, "d");
@@ -473,9 +534,10 @@ void metal_cache_tests(pl_metal mtl, int max_apple_family)
     damaged_start(&t, truncate_entry);
     damaged_start(&t, obsolete_entry);
     compute_cache_test(&t);
+    invalid_compute_cache_test(&t);
+    compute_file_cache_test(&t);
 
     const uint32_t *limits = mtl->gpu->glsl.max_group_size;
-    require_invalid_cached_size(&t, (uint32_t[3]) { 0, 4, 2 });
     require_invalid_cached_size(&t, (uint32_t[3]) { 1, limits[1] + 1, 1 });
     require_invalid_cached_size(&t, limits);
 

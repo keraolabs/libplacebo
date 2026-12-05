@@ -375,13 +375,6 @@ void metal_compute_tests(pl_metal mtl)
 {
     pl_gpu gpu = mtl->gpu;
     compute_dispatch_test(gpu);
-    REQUIRE(!pl_pass_create(gpu, &(struct pl_pass_params) {
-        .type = PL_PASS_COMPUTE,
-        .glsl_shader = "#version 450\n"
-            "layout(local_size_x=16, local_size_y=16, local_size_z=8) in;\n"
-            "void main() {}\n",
-    }));
-    REQUIRE(!pl_gpu_is_failed(gpu));
     uniform_buffer_tests(mtl);
 
     pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);

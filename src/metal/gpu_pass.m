@@ -178,7 +178,9 @@ pl_pass metal_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
         pass->params = pl_pass_params_copy(pass, params);
         struct pl_pass_mtl *pass_mtl = PL_PRIV(pass);
         struct metal_shaders shaders;
-        if (!metal_compile_shaders(gpu, params, pass, &shaders))
+        pl_cache cache = pl_gpu_cache(gpu);
+        pl_cache_obj entry;
+        if (!metal_compile_shaders(gpu, params, pass, &shaders, cache, &entry))
             goto error;
 
         pass_mtl->bindings = shaders.bindings;
@@ -198,9 +200,14 @@ pl_pass metal_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
                 goto error;
         }
 
+        if (entry.size)
+            pl_cache_set(cache, &entry);
         return pass;
 
 error:
+        pl_cache_obj_free(&entry);
+        if (shaders.cached && params->type == PL_PASS_COMPUTE)
+            pl_cache_set(cache, &entry);
         metal_pass_destroy(gpu, pass);
         return NULL;
     }

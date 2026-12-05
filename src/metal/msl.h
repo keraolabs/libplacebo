@@ -52,6 +52,7 @@ struct metal_shaders {
     struct metal_binding *bindings; // one per `pl_pass_params.descriptors` entry
     enum metal_stage_bits pushc_stages;
     uint32_t local_size[3];
+    bool cached;
 };
 
 // Creates the shader compiler, or logs an error and returns false.
@@ -60,6 +61,7 @@ bool metal_msl_init(pl_gpu gpu);
 void metal_msl_uninit(pl_gpu gpu);
 
 // Builds the shader functions of `params`. `bindings` is allocated on
-// `alloc`. Logs an error and returns false on failure.
+// `alloc`. The caller owns the returned cache entry, if any.
 bool metal_compile_shaders(pl_gpu gpu, const struct pl_pass_params *params,
-                           void *alloc, struct metal_shaders *out);
+                           void *alloc, struct metal_shaders *out,
+                           pl_cache cache, pl_cache_obj *entry);

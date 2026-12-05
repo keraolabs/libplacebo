@@ -269,7 +269,7 @@ static bool translate(pl_gpu gpu, const struct pl_pass_params *params, void *all
 // --- Cache
 //
 // An entry holds a `struct cache_header`, the stages using each descriptor
-// as one byte each, then the source and entry point name of every stage as
+// as one byte each, then the source and entry point name of each active stage as
 // NUL-terminated strings.
 
 struct cache_header {
@@ -328,6 +328,9 @@ static bool parse_entry(const struct pl_pass_params *params, pl_str data, void *
     if (header.num_descriptors != params->num_descriptors ||
         data.len < header.num_descriptors || (header.pushc_stages & ~stages))
         return false;
+    if (stages == STAGE_COMPUTE &&
+        (!header.local_size[0] || !header.local_size[1] || !header.local_size[2]))
+        return false;
 
     const uint8_t *desc_stages = data.buf;
     for (int i = 0; i < params->num_descriptors; i++) {
@@ -355,38 +358,16 @@ static bool parse_entry(const struct pl_pass_params *params, pl_str data, void *
     return true;
 }
 
-// Returns whether the cache held the shaders of `params`
-static bool load_cached(pl_gpu gpu, const struct pl_pass_params *params, void *alloc,
-                        struct metal_shaders *out, struct metal_msl msl[METAL_STAGES])
-{
-    pl_cache cache = pl_gpu_cache(gpu);
-    if (!cache)
-        return false;
-
-    pl_cache_obj obj = { .key = cache_key(gpu, params) };
-    if (!pl_cache_get(cache, &obj))
-        return false;
-
-    bool ok = parse_entry(params, (pl_str) { obj.data, obj.size }, alloc, out, msl);
-    if (!ok)
-        PL_WARN(gpu, "Metal: ignoring malformed cached MSL shaders 0x%"PRIx64, obj.key);
-    pl_cache_obj_free(&obj);
-    return ok;
-}
-
 static void append_string(pl_str *data, const char *str)
 {
     pl_str_append_raw(NULL, data, str, strlen(str) + 1);
 }
 
-static void store_cached(pl_gpu gpu, const struct pl_pass_params *params,
-                         const struct metal_shaders *shaders,
-                         const struct metal_msl msl[METAL_STAGES])
+static void serialize_entry(const struct pl_pass_params *params,
+                            const struct metal_shaders *shaders,
+                            const struct metal_msl msl[METAL_STAGES],
+                            pl_cache_obj *entry)
 {
-    pl_cache cache = pl_gpu_cache(gpu);
-    if (!cache)
-        return;
-
     struct cache_header header = {
         .num_descriptors = params->num_descriptors,
         .pushc_stages = shaders->pushc_stages,
@@ -406,7 +387,9 @@ static void store_cached(pl_gpu gpu, const struct pl_pass_params *params,
         append_string(&data, msl[s].entry);
     }
 
-    pl_cache_str(cache, cache_key(gpu, params), &data);
+    entry->data = data.buf;
+    entry->size = data.len;
+    entry->free = pl_free;
 }
 
 static bool translate_stages(pl_gpu gpu, const struct pl_pass_params *params, void *alloc,
@@ -476,30 +459,45 @@ static bool build_functions(pl_gpu gpu, const struct pl_pass_params *params,
 }
 
 bool metal_compile_shaders(pl_gpu gpu, const struct pl_pass_params *params,
-                           void *alloc, struct metal_shaders *out)
+                           void *alloc, struct metal_shaders *out,
+                           pl_cache cache, pl_cache_obj *entry)
 {
     *out = (struct metal_shaders) {
         .bindings = pl_calloc_ptr(alloc, params->num_descriptors, out->bindings),
     };
+    *entry = (pl_cache_obj) {0};
+    if (!assign_bindings(gpu, params, out->bindings))
+        return false;
+
     void *tmp = pl_tmp(NULL);
     struct metal_msl msl[METAL_STAGES];
-    bool ok = assign_bindings(gpu, params, out->bindings);
-    if (ok && load_cached(gpu, params, tmp, out, msl)) {
-        if (build_functions(gpu, params, msl, out, true)) {
+    bool ok = true;
+    if (cache)
+        entry->key = cache_key(gpu, params);
+    if (pl_cache_get(cache, entry)) {
+        bool parsed = parse_entry(params, (pl_str) { entry->data, entry->size },
+                                  tmp, out, msl);
+        if (!parsed) {
+            PL_WARN(gpu, "Metal: ignoring malformed cached MSL shaders 0x%"PRIx64, entry->key);
+        } else if (build_functions(gpu, params, msl, out, true)) {
+            out->cached = true;
             PL_DEBUG(gpu, "Metal: using cached MSL shaders");
             goto done;
         }
+
+        pl_cache_obj_free(entry);
+        pl_cache_set(cache, entry);
         out->pushc_stages = 0;
         for (int i = 0; i < params->num_descriptors; i++)
             out->bindings[i].stages = 0;
     }
-    ok = ok && translate_stages(gpu, params, tmp, out, msl) &&
-               build_functions(gpu, params, msl, out, false);
+
+    ok = translate_stages(gpu, params, tmp, out, msl) &&
+         build_functions(gpu, params, msl, out, false);
+    if (ok && cache)
+        serialize_entry(params, out, msl, entry);
 
 done:
-    if (ok)
-        store_cached(gpu, params, out, msl);
-
     pl_free(tmp);
     return ok;
 }

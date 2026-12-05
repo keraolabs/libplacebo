@@ -51,6 +51,9 @@ static id<MTLCounterSet> timestamp_set(id<MTLDevice> device)
 pl_timer metal_timer_create(pl_gpu gpu)
 {
     @autoreleasepool {
+        if (!metal_gpu_usable(gpu))
+            return NULL;
+
         struct pl_mtl *p = PL_PRIV(gpu);
         id<MTLCounterSet> set = timestamp_set(p->device);
         if (!set)
