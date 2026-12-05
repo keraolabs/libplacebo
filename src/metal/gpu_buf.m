@@ -83,16 +83,21 @@ pl_buf metal_buf_create(pl_gpu gpu, const struct pl_buf_params *params)
                     params->host_readable || params->uniform;
         MTLResourceOptions options = host ? MTLResourceStorageModeShared
                                           : MTLResourceStorageModePrivate;
-        const void *data = host ? params->initial_data : NULL;
-        buf_mtl->buf = metal_new_buffer(gpu, data, params->size, options);
+        size_t length = params->uniform || params->storable
+                      ? PL_ALIGN2(params->size, MSL_STRUCT_ALIGN) : params->size;
+        buf_mtl->buf = metal_new_buffer(gpu, NULL, length, options);
         if (!buf_mtl->buf)
             goto error;
 
         if (params->host_mapped)
             buf->data = buf_mtl->buf.contents;
-        if (!host && params->initial_data &&
-            !upload_initial_data(gpu, buf, params->initial_data))
-            goto error;
+        if (params->initial_data) {
+            if (host) {
+                memcpy(buf_mtl->buf.contents, params->initial_data, params->size);
+            } else if (!upload_initial_data(gpu, buf, params->initial_data)) {
+                goto error;
+            }
+        }
 
         return buf;
 

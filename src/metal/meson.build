@@ -31,6 +31,7 @@ if metal.allowed()
     'metal/gpu_pass.m',
     'metal/gpu_tex.m',
     'metal/msl.m',
+    'metal/timer.m',
   ]
 else
   sources += 'metal/stubs.c'

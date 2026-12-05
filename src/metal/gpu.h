@@ -32,10 +32,14 @@
 // Largest size of data set with `setVertexBytes` and `setFragmentBytes`
 #define METAL_MAX_SET_BYTES 4096
 
+// Alignment of MSL buffer argument structs
+#define MSL_STRUCT_ALIGN 16
+
 // Device capabilities, capped by `pl_metal_params.max_apple_family`
 struct metal_caps {
     int apple_family;       // highest supported MTLGPUFamilyApple<n>
     bool float32_filtering; // MTLDevice.supports32BitFloatFiltering
+    MTLReadWriteTextureTier readwrite_tier;
 };
 
 // Returns NULL if the device does not support METAL_MIN_APPLE_FAMILY, or
@@ -159,6 +163,26 @@ void metal_encode_buf_copy(struct metal_cmd *cmd, id<MTLBuffer> dst, size_t dst_
 
 void metal_gpu_flush(pl_gpu gpu);
 void metal_gpu_finish(pl_gpu gpu);
+
+enum metal_timer_samples {
+    METAL_TIMER_ENCODER = 2,
+    METAL_TIMER_RENDER = 4,
+};
+
+struct metal_timer_sample {
+    id<MTLCounterSampleBuffer> buffer;
+    NSUInteger index;
+};
+
+pl_timer metal_timer_create(pl_gpu gpu);
+void metal_timer_destroy(pl_gpu gpu, pl_timer timer);
+uint64_t metal_timer_query(pl_gpu gpu, pl_timer timer);
+
+// Call under the command lock. If a buffer is returned, record the sample
+// with metal_timer_end after encoding the work and before metal_cmd_end.
+struct metal_timer_sample metal_timer_begin(pl_gpu gpu, pl_timer timer);
+void metal_timer_end(struct metal_cmd *cmd, pl_timer timer,
+                     struct metal_timer_sample sample, enum metal_timer_samples count);
 
 pl_buf metal_buf_create(pl_gpu gpu, const struct pl_buf_params *params);
 void metal_buf_destroy(pl_gpu gpu, pl_buf buf);

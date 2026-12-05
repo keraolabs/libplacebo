@@ -468,9 +468,6 @@ static void info_callback(void *priv, const struct pl_dispatch_info *dinfo)
 {
     struct pass_state *pass = priv;
     const struct pl_render_params *params = pass->params;
-    if (!params->info_callback)
-        return;
-
     pass->info.pass = dinfo;
     params->info_callback(params->info_priv, &pass->info);
     pass->info.index++;
@@ -3687,7 +3684,7 @@ static void pass_begin_frame(struct pass_state *pass)
     pl_renderer rr = pass->rr;
     const struct pl_render_params *params = pass->params;
 
-    pl_dispatch_callback(rr->dp, pass, info_callback);
+    pl_dispatch_callback(rr->dp, pass, params->info_callback ? info_callback : NULL);
     pl_dispatch_reset_frame(rr->dp);
 
     for (int i = 0; i < params->num_hooks; i++) {

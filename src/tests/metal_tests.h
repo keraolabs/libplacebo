@@ -33,6 +33,8 @@ struct pl_pass_params snapshot_pass_params(pl_gpu gpu);
 void metal_translation_tests(pl_gpu gpu);
 void metal_cache_tests(pl_metal mtl, int max_apple_family);
 void metal_snapshot_tests(pl_metal mtl);
+void metal_compute_tests(pl_metal mtl);
+void metal_timer_tests(pl_metal mtl);
 void metal_emulated_format_tests(pl_gpu gpu);
 
 enum half_rounding {

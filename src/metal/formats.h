@@ -26,6 +26,7 @@ enum metal_format_features {
     METAL_FMT_FILTER32 = 1 << 1, // Filter where 32-bit float filtering is supported
     METAL_FMT_COLOR    = 1 << 2,
     METAL_FMT_BLEND    = 1 << 3,
+    METAL_FMT_WRITE    = 1 << 4,
 };
 
 struct metal_format {

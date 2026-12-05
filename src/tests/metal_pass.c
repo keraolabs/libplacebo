@@ -364,11 +364,13 @@ void metal_emulated_format_tests(pl_gpu gpu)
         .host_writable  = true,
     ));
     REQUIRE(uploaded);
+    pl_timer timer = pl_timer_create(gpu);
     bool done = false;
     REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
         .tex        = uploaded,
         .ptr        = padded,
         .row_pitch  = pitch,
+        .timer      = timer,
         .callback   = set_flag,
         .priv       = &done,
     )));
@@ -377,6 +379,11 @@ void metal_emulated_format_tests(pl_gpu gpu)
     REQUIRE_MEMEQ(out, expected, sizeof(out));
     pl_gpu_finish(gpu);
     REQUIRE(done);
+    if (timer) {
+        REQUIRE(pl_timer_query(gpu, timer) > 0);
+        REQUIRE(pl_timer_query(gpu, timer) == 0);
+    }
+    pl_timer_destroy(gpu, &timer);
 
     pl_tex_destroy(gpu, &initial);
     pl_tex_destroy(gpu, &uploaded);

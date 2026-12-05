@@ -55,9 +55,10 @@
         .sample_order    = IDX(0, 1, 2, 3),     \
     }
 
-#define ALL  (METAL_FMT_FILTER | METAL_FMT_COLOR | METAL_FMT_BLEND)
-#define ALL32 (METAL_FMT_FILTER32 | METAL_FMT_COLOR | METAL_FMT_BLEND)
-#define INT  METAL_FMT_COLOR
+#define FILTER_COLOR_BLEND (METAL_FMT_FILTER | METAL_FMT_COLOR | METAL_FMT_BLEND)
+#define ALL  (FILTER_COLOR_BLEND | METAL_FMT_WRITE)
+#define ALL32 (METAL_FMT_FILTER32 | METAL_FMT_COLOR | METAL_FMT_BLEND | METAL_FMT_WRITE)
+#define INT  (METAL_FMT_COLOR | METAL_FMT_WRITE)
 
 #define V(name) MTLVertexFormat##name
 #define NOV MTLVertexFormatInvalid
@@ -114,13 +115,13 @@ static const struct metal_format metal_formats[] = {
         FMT("bgr10a2",  4, 4, UNORM, BITS(10, 10, 10, 2), IDX(2, 1, 0, 3))},
     {MTLPixelFormatRGB10A2Uint,  NOV, INT,
         FMT("rgb10a2u", 4, 4, UINT,  BITS(10, 10, 10, 2), IDX(0, 1, 2, 3))},
-    {MTLPixelFormatB5G6R5Unorm,  NOV, ALL,
+    {MTLPixelFormatB5G6R5Unorm,  NOV, FILTER_COLOR_BLEND,
         FMT("bgr565",   3, 2, UNORM, BITS(5,  6,  5),     IDX(2, 1, 0))},
-    {MTLPixelFormatA1BGR5Unorm,  NOV, ALL,
+    {MTLPixelFormatA1BGR5Unorm,  NOV, FILTER_COLOR_BLEND,
         FMT("a1bgr5",   4, 2, UNORM, BITS(1,  5,  5,  5), IDX(3, 2, 1, 0))},
-    {MTLPixelFormatABGR4Unorm,   NOV, ALL,
+    {MTLPixelFormatABGR4Unorm,   NOV, FILTER_COLOR_BLEND,
         FMT("abgr4",    4, 2, UNORM, BITS(4,  4,  4,  4), IDX(3, 2, 1, 0))},
-    {MTLPixelFormatBGR5A1Unorm,  NOV, ALL,
+    {MTLPixelFormatBGR5A1Unorm,  NOV, FILTER_COLOR_BLEND,
         FMT("bgr5a1",   4, 2, UNORM, BITS(5,  5,  5,  1), IDX(2, 1, 0, 3))},
 
     // Sampled half floats for 32-bit float data, which only some devices filter
@@ -150,11 +151,40 @@ static const struct metal_format metal_formats[] = {
 #undef INT
 #undef ALL32
 #undef ALL
+#undef FILTER_COLOR_BLEND
 #undef REGFMT
 #undef EMUFMT
 #undef BITS
 #undef IDX
 #undef FMT
+
+static bool readwrite_supported(MTLPixelFormat pixel, MTLReadWriteTextureTier tier)
+{
+    switch (pixel) {
+    case MTLPixelFormatR32Float:
+    case MTLPixelFormatR32Uint:
+    case MTLPixelFormatR32Sint:
+        return tier >= MTLReadWriteTextureTier1;
+    case MTLPixelFormatRGBA32Float:
+    case MTLPixelFormatRGBA32Uint:
+    case MTLPixelFormatRGBA32Sint:
+    case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRGBA16Uint:
+    case MTLPixelFormatRGBA16Sint:
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatRGBA8Uint:
+    case MTLPixelFormatRGBA8Sint:
+    case MTLPixelFormatR16Float:
+    case MTLPixelFormatR16Uint:
+    case MTLPixelFormatR16Sint:
+    case MTLPixelFormatR8Unorm:
+    case MTLPixelFormatR8Uint:
+    case MTLPixelFormatR8Sint:
+        return tier >= MTLReadWriteTextureTier2;
+    default:
+        return false;
+    }
+}
 
 static enum pl_fmt_caps format_caps(const struct metal_format *mfmt,
                                     struct metal_caps caps)
@@ -177,6 +207,11 @@ static enum pl_fmt_caps format_caps(const struct metal_format *mfmt,
         ret |= PL_FMT_CAP_BLENDABLE;
     if ((f & METAL_FMT_COLOR) && !integer)
         ret |= PL_FMT_CAP_BLITTABLE;
+    if (f & METAL_FMT_WRITE) {
+        ret |= PL_FMT_CAP_STORABLE;
+        if (readwrite_supported(mfmt->pixel, caps.readwrite_tier))
+            ret |= PL_FMT_CAP_READWRITE;
+    }
     if (mfmt->vertex != MTLVertexFormatInvalid)
         ret |= PL_FMT_CAP_VERTEX;
     return ret;
@@ -204,6 +239,8 @@ void metal_setup_formats(struct pl_gpu_t *gpu)
         fmt->fourcc = pl_fmt_fourcc(fmt);
         if (fmt->caps & PL_FMT_CAP_VERTEX)
             fmt->glsl_type = pl_var_glsl_type_name(pl_var_from_fmt(fmt, ""));
+        if (fmt->caps & PL_FMT_CAP_STORABLE)
+            fmt->glsl_format = pl_fmt_glsl_format(fmt, fmt->num_components);
 
         PL_ARRAY_APPEND(gpu, formats, fmt);
     }
