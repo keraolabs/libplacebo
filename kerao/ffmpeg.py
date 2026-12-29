@@ -16,8 +16,8 @@ from common import (
 )
 from framework import delivered_framework, framework_binary
 
-FFMPEG_TAG = "n9.1-kerao.5"
-FFMPEG_COMMIT = "f963cba5087b666538331ceed14ebadcb5facecb"
+FFMPEG_TAG = "n9.1-kerao.6"
+FFMPEG_COMMIT = "c28df85f4982daaa4e40b4c46f998a06443d0a6c"
 KERAO_INFIX = "-kerao."
 DEV_IDENTITY_SUFFIX = r"-kerao\.[0-9]+-dev\.[0-9]+"
 LINKED = ("libavutil", "libavcodec")
