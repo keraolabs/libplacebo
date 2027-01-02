@@ -60,7 +60,7 @@ The fork has no CI: the Metal device of GitHub-hosted macOS runners is "Apple Pa
   Without them meson would take Jinja from the host or build without fast_float, so both scripts refuse to start.
 - A booted iOS Simulator running iOS 17.0 or newer, for the build's consumer program. `xcrun simctl list devices available` lists them and `xcrun simctl boot <udid>` boots one. Without one the build stops before it starts; the test script does not need it.
 - Network access to the two repositories under [Dependencies](#dependencies).
-- The output directory of the FFmpeg fork's `kerao/build.py` for the pinned FFmpeg tag, `n9.1-kerao.6` (commit `c28df85f4982daaa4e40b4c46f998a06443d0a6c`), or in a `dev` build for a dev identity of the same upstream version, see [Modes](#modes). The scripts link against it and never build FFmpeg themselves.
+- The output directory of the FFmpeg fork's `kerao/build.py` for the pinned FFmpeg tag, `n9.1-kerao.7` (commit `c4c9cb031652b37d6e85a20cff8404b5a5ae3de5`), or in a `dev` build for a dev identity of the same upstream version, see [Modes](#modes). The scripts link against it and never build FFmpeg themselves.
 
 The test script also runs the Metal test on an iPhone, which needs these steps by hand:
 
